@@ -125,6 +125,30 @@ export async function apply(ctx, config) {
     log('warn', `读取记忆库失败，按空库继续：${message(error)}`)
   }
 
+  if (storageKind === 'go') {
+    try {
+      const capability = await store.governedCapabilities()
+      if (capability.protocol !== 1) throw new Error('不支持的记忆恢复协议')
+      ctx.effect(() => ctx.provide('orchestraMemoryWriter', {
+        protocol: 1,
+        async writeMemory(input) {
+          try {
+            return (await engine.governedWrite(input)).entries
+          } finally {
+            await engine.reload()
+          }
+        },
+        async fenceAndInspect(scope) {
+          const result = await store.governedFenceAndInspect(scope)
+          await engine.reload()
+          return result
+        },
+      }), 'memory-plugin:orchestra-writer')
+    } catch (error) {
+      log('warn', `编排记忆恢复不可用：${message(error)}`)
+    }
+  }
+
   // 桌面端的宿主日志不落在插件能读的地方；关键路径同时写一份到数据目录，
   // 出问题时可以直接看 <storageDir>/plugin.log；同一条还会写进 logs/ 的结构化 JSON 日志。
   const debug = createDebugLog(store, log)

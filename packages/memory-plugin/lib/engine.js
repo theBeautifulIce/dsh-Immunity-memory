@@ -399,12 +399,14 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
 
   // 远程存储（Go 服务）走 load/apply；本地回退走 read/write。
   const remote = typeof store.load === 'function' && typeof store.apply === 'function'
+  const snapshotGenerations = new WeakMap()
 
   /** 首次加载：远程存储是异步的（HTTP 到 Go 服务）。 */
   async function ensureLoaded() {
     if (state === undefined) {
       const raw = remote ? await store.load() : store.read()
       state = hydrate(raw)
+      if (store.snapshotGeneration) snapshotGenerations.set(state, store.snapshotGeneration(raw))
       const backfilled = backfillLegacyTtl(state, settings())
       reindexAll()
       await refreshManualEdges()
@@ -494,7 +496,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   async function persist() {
     const current = currentState()
     current.updatedAt = new Date().toISOString()
-    if (remote) return store.apply(current)
+    if (remote) return store.apply(current, snapshotGenerations.get(current))
     return store.write(current)
   }
 
@@ -3170,6 +3172,15 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     checkPitfalls,
     meta: () => currentState().meta,
     writeHooks,
+    governedWrite: async (input) => {
+      const active = settings()
+      assertEnabled(active)
+      for (const item of input.items) assertLayerWritable(active, normalizeLayer(item.layer), 'user')
+      return store.governedWrite({ ...input,
+        default_ttl_days: active.write.defaultTtlDays,
+        default_importance: active.write.defaultImportance,
+      })
+    },
     diagnostics,
     injectionStats,
     // 自动记忆：只检测/排队，写入由 memory_capture 显式提交
@@ -4148,6 +4159,11 @@ function resolveRefIds(value, items, selfId) {
 
 function normalizeSource(raw) {
   const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const keys = ['source_run_id', 'memory_run_id', 'batch_id', 'decision_id', 'client_key']
+  const orchestra = source.kind === 'system' && source.orchestra
+    && keys.every((key) => typeof source.orchestra[key] === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(source.orchestra[key]))
+    ? Object.fromEntries(keys.map((key) => [key, source.orchestra[key]]))
+    : undefined
   return {
     kind: ['user', 'agent', 'system', 'import'].includes(source.kind) ? source.kind : 'user',
     sessionId: typeof source.sessionId === 'string' ? truncate(source.sessionId, 120) : null,
@@ -4159,6 +4175,7 @@ function normalizeSource(raw) {
     confidence: source.confidence === null || source.confidence === undefined
       ? null
       : clampNumber(source.confidence, 0, 1, null),
+    ...(orchestra && { orchestra }),
   }
 }
 
