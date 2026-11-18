@@ -30,12 +30,13 @@ import (
 
 // Source 是条目的来源信息。
 type Source struct {
-	Kind       string   `json:"kind"`
-	SessionID  *string  `json:"sessionId"`
-	Workspace  *string  `json:"workspace"`
-	Quote      *string  `json:"quote,omitempty"`
-	Turn       *int     `json:"turn,omitempty"`
-	Confidence *float64 `json:"confidence,omitempty"`
+	Kind       string           `json:"kind"`
+	SessionID  *string          `json:"sessionId"`
+	Workspace  *string          `json:"workspace"`
+	Quote      *string          `json:"quote,omitempty"`
+	Turn       *int             `json:"turn,omitempty"`
+	Confidence *float64         `json:"confidence,omitempty"`
+	Orchestra  *OrchestraSource `json:"orchestra,omitempty"`
 }
 
 // Item 与 Node 侧的条目结构一一对应。
@@ -114,7 +115,7 @@ type execer interface {
 }
 
 // SchemaVersion 是当前迁移版本。
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 // Open 打开数据库并执行迁移。
 func Open(path string, logf func(string, ...any)) (*Store, error) {
@@ -169,6 +170,7 @@ func (s *Store) migrate() error {
 		{2, "FTS5 全文索引 items_fts", migrateV2},
 		{3, "语义向量表 memory_vectors", migrateV3},
 		{4, "过滤用 items_meta 表", migrateV4},
+		{5, "编排记忆写入凭据与 attempt 围栏", migrateGoverned},
 	}
 	// 迁移版本表与 Node 回退层分开：两边版本号含义不同（Node v2=向量表，Go v2=FTS5）。
 	// 共用 schema_migrations 会让 Go 看到旧库的 version=2 而跳过建 items_fts，检索直接报错。
@@ -429,9 +431,13 @@ func (s *Store) Load() (*State, error) {
 }
 
 func (s *Store) loadMemories() ([]Item, error) {
-	rows, err := s.db.Query(`SELECT id, layer, type, title, content, metadata, created_at, updated_at,
+	return loadMemoryRows(s.db, "")
+}
+
+func loadMemoryRows(db execer, where string, args ...any) ([]Item, error) {
+	rows, err := db.Query(`SELECT id, layer, type, title, content, metadata, created_at, updated_at,
 		COALESCE(last_accessed, ''), access_count, importance_score, COALESCE(freshness_period, 0), status
-		FROM memories`)
+		FROM memories`+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -664,6 +670,10 @@ func (s *Store) UpsertItems(items []Item) error {
 }
 
 func (s *Store) upsertItem(tx *sql.Tx, item Item) error {
+	return s.upsertItemWithQuestions(tx, item, false)
+}
+
+func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions bool) error {
 	score := float64(clampImportance(item.Importance)) / 10
 	switch {
 	case item.Type == "note" && item.Notebook != nil && *item.Notebook == "daily":
@@ -691,7 +701,7 @@ func (s *Store) upsertItem(tx *sql.Tx, item Item) error {
 	default:
 		// 写入没带问法时沿用库里已有的，避免旧副本把问法抹平（与 Node 侧同一条保护）。
 		questions := item.Questions
-		if len(questions) == 0 {
+		if !replaceQuestions && len(questions) == 0 {
 			questions = storedQuestions(tx, item.ID)
 		}
 		if questions == nil {

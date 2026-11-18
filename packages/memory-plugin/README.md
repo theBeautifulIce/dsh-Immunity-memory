@@ -64,6 +64,12 @@ Go 服务二进制缺失或启动失败时，`auto` 会自动回退并在日志/
 - `performance.nativeCore`：是否启用 Rust 原生核心
 - `tools.enabled`：是否向模型暴露记忆工具
 
+## Orchestra 受控记忆写入
+
+带受控写入迁移的 Go 侧车启动成功后，插件通过 Cordis 提供私有 `orchestraMemoryWriter` 服务（协议 1）。宿主完成批准检查后调用该服务。记忆条目和逐条回执使用同一个 SQLite 事务提交。恢复查询先在同一数据库永久封锁旧 attempt，再读取批次回执。
+
+Node SQLite 和 JSON 回退层不会注册该服务。恢复需要使用原来的 Go 存储目录。迁移存储目录或从备份恢复前，应先处理待核对的批次。
+
 ## 许可
 
 MIT

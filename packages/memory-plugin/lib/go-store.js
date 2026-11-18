@@ -154,6 +154,15 @@ export function createGoStore(ctx, log, getSettings) {
   let knownMeta = ''
   let knownCreatedAt = ''
   let lastError = null
+  let governedQueue = Promise.resolve()
+  let generation = 0
+  const snapshotGenerations = new WeakMap()
+
+  const serialize = (operation) => {
+    const result = governedQueue.then(operation)
+    governedQueue = result.then(() => {}, () => {})
+    return result
+  }
 
   const request = async (path, body) => {
     if (closed) throw new Error('Go 服务已关闭')
@@ -261,8 +270,25 @@ export function createGoStore(ctx, log, getSettings) {
       await ensure()
       return true
     },
+    async governedCapabilities() {
+      await ensure()
+      return request('/orchestra-memory/capabilities', {})
+    },
+    governedWrite(input) {
+      return serialize(async () => {
+        await ensure()
+        generation += 1
+        return request('/orchestra-memory/write', input)
+      })
+    },
+    governedFenceAndInspect(scope) {
+      return serialize(async () => {
+        await ensure()
+        return request('/orchestra-memory/fence-inspect', scope)
+      })
+    },
     /** 桥接接口：engine 用 load/apply/search。 */
-    async load() {
+    load() { return serialize(async () => {
       await ensure()
       const snapshot = await request('/snapshot', {})
       const state = snapshot.state
@@ -271,10 +297,13 @@ export function createGoStore(ctx, log, getSettings) {
       knownSettings = JSON.stringify(state.settings ?? {})
       knownMeta = JSON.stringify(state.meta ?? {})
       knownCreatedAt = state.createdAt ?? ''
+      snapshotGenerations.set(state, generation)
       return state
-    },
-    async apply(state) {
+    }) },
+    snapshotGeneration: (state) => snapshotGenerations.get(state),
+    apply(state, loadedGeneration = snapshotGenerations.get(state)) { return serialize(async () => {
       await ensure()
+      if (generation !== 0 && loadedGeneration !== generation) throw new Error('记忆库有新的编排写入，请重载快照')
       const items = Array.isArray(state.items) ? state.items : []
       const upserts = []
       const seen = new Set()
@@ -322,7 +351,7 @@ export function createGoStore(ctx, log, getSettings) {
       }
       knownAudit = nextAudit
       return new Date().toISOString()
-    },
+    }) },
     /** 混合检索：FTS5 + 语义 + 图谱 + 融合全部在 Go 服务里完成。 */
     async search(options) {
       await ensure()
