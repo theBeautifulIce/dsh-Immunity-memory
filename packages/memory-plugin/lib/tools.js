@@ -5,6 +5,7 @@
  * 和"模型读到的"永远是同一份数据。
  */
 import { TOOL_NAMES } from './engine.js'
+import { toolSurface } from './progressive-tools.js'
 import { CAPTURE_TRIGGERS, captureLabel } from './capture.js'
 import { LAYERS, STORED_NOTEBOOK_IDS } from './settings.js'
 import { message } from './store.js'
@@ -462,6 +463,7 @@ const captureOutput = {
  * ctx.tools.register(definition, options) 的 definition 必须带 output。
  */
 export function registerTools(ctx, engine, log) {
+  const surface = toolSurface(ctx.tools, engine)
   const disposers = []
   const register = (definition) => {
     try {
@@ -473,7 +475,8 @@ export function registerTools(ctx, engine, log) {
           return toLossless(await definition.execute(args, exec))
         },
       }
-      disposers.push(ctx.tools.register(wrapped))
+      const remove = surface.register(wrapped)
+      if (remove) disposers.push(remove)
     } catch (error) {
       log('warn', `注册工具 ${definition.name} 失败：${message(error)}`)
     }
@@ -1043,7 +1046,10 @@ export function registerTools(ctx, engine, log) {
     },
   })
 
+  if (surface.discovery) register(surface.discovery)
+
   return () => {
+    surface.stop()
     for (const dispose of disposers) {
       try {
         dispose()

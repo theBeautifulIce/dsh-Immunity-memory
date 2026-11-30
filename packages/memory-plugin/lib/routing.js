@@ -281,7 +281,7 @@ export function assessRule({ id, revision }, verifier, observations, scope, comp
   return result
 }
 
-export function renderRoute(result, settings, hardMax, additional = []) {
+export function renderRoute(result, settings, hardMax, additional = [], priorOmitted = []) {
   const full = settings.prompt.fullInject !== false
   const { topN, maxChars } = promptBudget(settings)
   const limit = full ? hardMax : Math.min(hardMax, maxChars)
@@ -325,7 +325,13 @@ export function renderRoute(result, settings, hardMax, additional = []) {
   for (const item of result.projectChoices?.items ?? []) {
     push(item, `[Project choice ${item.id}] ${item.summary} (${item.key})`)
   }
-  chunks.push(...additional)
+  const critical = !full ? additional.filter(entry => entry.critical === true) : []
+  if (critical.length) {
+    chunks.unshift(...critical)
+    chunks.push(...additional.filter(entry => entry.critical !== true))
+  } else {
+    chunks.push(...additional)
+  }
   const footer = 'Memory context overflow.'
   const firstAction = chunks.find((entry) => applicable.has(entry.id) || (skill != null && entry.id === skill.id))
   const restricted = result.trace.mode === 'restricted'
@@ -347,7 +353,7 @@ export function renderRoute(result, settings, hardMax, additional = []) {
   const guidance = lines.join(' ')
   const compact = compactStates.length > 0 ? compactStates.join(' ')
     : firstAction ? 'Use only applicable memory actions.' : 'Answer from facts. Report missing memory.'
-  const overflowReserve = chunks.length > 1 ? footer.length + 1 : 0
+  const overflowReserve = priorOmitted.length || chunks.length > 1 ? footer.length + 1 : 0
   const firstActionSpace = firstAction == null ? 0 : firstAction.text.length + overflowReserve + 1
   const needsSpace = firstAction != null && compact.length + firstActionSpace <= limit
     && guidance.length + firstActionSpace > limit
@@ -355,11 +361,16 @@ export function renderRoute(result, settings, hardMax, additional = []) {
   const header = [preferred, ...compactStates].find((line) => line.length <= limit) ?? ''
   const text = header ? [header] : []
   const included = []
-  const omitted = []
+  const omitted = [...priorOmitted]
   let chars = header.length
   let skillIncluded = false
   for (const entry of chunks) {
-    const part = skillIncluded ? entry.text : entry.withoutSkill ?? entry.text
+    let part = skillIncluded ? entry.text : entry.withoutSkill ?? entry.text
+    const room = limit - chars - overflowReserve - Number(text.length > 0)
+    const prefix = '[' + entry.id + '] '
+    if (entry.progressive && part.length > room && room >= prefix.length + 2 && part.startsWith(prefix)) {
+      part = part.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…'
+    }
     const size = part.length + Number(text.length > 0)
     if (chars + size + overflowReserve > limit || (!full && included.length >= topN)) {
       if (entry.id != null) omitted.push(entry.id)

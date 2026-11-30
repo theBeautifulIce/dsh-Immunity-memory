@@ -72,6 +72,9 @@ run('证据原文与产物复核测试', ['tests/evidence-recheck.test.mjs'])
 
 run('项目路由与遵循验证测试', ['tests/routing.test.mjs'])
 run('作用域摘要与用户意图测试', ['tests/scoped-digest.test.mjs'])
+run('生命周期与渐进加载回归', ['--test', ...readdirSync(join(ROOT, 'tests'))
+  .filter(name => /^(?:lifecycle-|progressive-|import-recovery|paired-tool-surface).*\.test\.mjs$/u.test(name))
+  .sort().map(name => 'tests/' + name)])
 
 run('旧库碰撞投影测试', ['tests/legacy-optimize.test.mjs'])
 run('旧库记事本实迁移测试', ['tests/notebook-migration.test.mjs'])

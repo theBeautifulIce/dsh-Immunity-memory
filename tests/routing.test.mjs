@@ -274,6 +274,8 @@ test('legacy workspaces need a unique binding and alias changes take effect on t
   assert.equal(engine.getItem('alias-row', scopeA)?.id, 'alias-row')
   assert.equal(engine.getItem('alias-row', scopeB), undefined)
   const renderA = () => engine.promptDigest(Date.now(), a, { scope: scopeA })
+  assert.doesNotMatch(renderA(), /aliased legacy row/u)
+  engine.noteTurnContext({ scope: scopeA, kind: 'user', text: 'aliased legacy row' })
   assert.match(renderA(), /aliased legacy row/u)
   switchAlias()
   assert.equal(engine.getItem('alias-row', scopeA), undefined)

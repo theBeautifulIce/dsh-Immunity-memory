@@ -15,7 +15,9 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { readFileSync } from 'node:fs'
+import { constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import {
   LAYERS,
   LAYER_IDS,
@@ -42,6 +44,7 @@ import { nextBackoff, promptCost, reviewCostSummary } from './cost.js'
 import { createSearchEngine } from './search.js'
 import { fallbackCosineBatch, fallbackDedupe, fallbackImportance } from './fallback-math.js'
 import { estimateTokens, jaccard, tokenize } from './text.js'
+import { selectProgressiveCandidates, packProgressiveDigest } from './progressive-digest.js'
 import { createDigestRanking } from './digest-ranking.js'
 import {
   CAPTURE_TRIGGERS,
@@ -3278,7 +3281,61 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
   }
 
-  async function importData(payload, mode = 'merge') {
+  let importPreview = null
+
+  async function recoveryPoint(tag) {
+    if (!store.backup || !store.listBackups || !store.restore) {
+      throw createError('BACKUP_REQUIRED', '当前存储不能创建并恢复原生备份，已取消操作。')
+    }
+    const receipt = await store.backup(tag)
+    const name = receipt.name || basename(receipt.path)
+    const report = await api.verifyBackup(name)
+    if (!report.ok || report.path !== receipt.path) throw createError('BACKUP_REQUIRED', '操作前备份未通过校验，已取消操作。')
+    return name
+  }
+
+  async function snapshotHash(path) {
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(path)) hash.update(chunk)
+    return hash.digest('hex')
+  }
+
+  async function previewRestore(name) {
+    const report = await api.verifyBackup(name)
+    if (!report.ok) return report
+    if (!report.name.endsWith('.sqlite3') || !lstatSync(report.path).isFile()) throw createError('INVALID_BACKUP', '请选择本地 SQLite 备份文件。')
+    const digest = await snapshotHash(report.path)
+    return { ...report, fingerprint: recordHash([report.name, digest, currentState()]) }
+  }
+
+  async function restoreBackup(name, expected) {
+    if (!store.restore) throw createError('UNSUPPORTED', '当前存储不支持恢复原生备份。')
+    if (typeof name !== 'string' || !name || basename(name) !== name) throw createError('NOT_FOUND', '请选择备份列表中的文件。')
+    const report = await previewRestore(name)
+    if (!report.ok) throw createError('INVALID_BACKUP', '所选备份未通过校验，未恢复。')
+    if (expected !== undefined && expected !== report.fingerprint) throw createError('STALE_PREVIEW', '备份或当前库已变化，请重新校验。')
+    // 新的回滚快照可能触发保留上限并轮转掉所选旧快照。
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-memory-restore-'))
+    const staged = join(dir, 'selected.sqlite3')
+    try {
+      copyFileSync(report.path, staged)
+      let backup
+      try {
+        backup = await recoveryPoint('pre_restore')
+      } finally {
+        if (!existsSync(report.path)) copyFileSync(staged, report.path, constants.COPYFILE_EXCL)
+      }
+      if ((await previewRestore(name)).fingerprint !== report.fingerprint) throw createError('INVALID_BACKUP', '所选备份已变更，未恢复。')
+      const result = await store.restore(name)
+      importPreview = null
+      await api.reload()
+      return { ...result, restored: name, backup }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  async function importData(payload, mode = 'merge', options = {}) {
     const hook = await writeHooks.runBefore({
       action: 'import',
       input: { payload, mode },
@@ -3402,6 +3459,24 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
       accepted.push(item)
     }
+    if (!accepted.length) throw createError('EMPTY_IMPORT', '没有可导入的有效条目，记忆库未更改。')
+    const summary = { imported: accepted.length, skipped, ttlFilled, mode }
+    if (mode === 'replace' || options.preview || options.token) {
+      const keptIds = new Set(accepted.map(item => item.id))
+      summary.deleted = mode === 'replace' ? previous.items.filter(item => !protectedIds.has(item.id) && !keptIds.has(item.id)).length : 0
+      summary.protected = mode === 'replace' ? protectedItems.length : 0
+      const fingerprint = recordHash([previous, active, mode, payload, summary])
+      if (options.preview === true) {
+        importPreview = { token: randomUUID(), fingerprint }
+        return { ...summary, token: importPreview.token }
+      }
+      if (!options.token) throw createError('PREVIEW_REQUIRED', '请先预览替换影响，再确认导入。')
+      if (!importPreview || importPreview.token !== options.token || importPreview.fingerprint !== fingerprint) {
+        throw createError('STALE_PREVIEW', '记忆库或导入内容已变化，请重新预览。')
+      }
+      importPreview = null
+      if (mode === 'replace') summary.backup = await recoveryPoint('pre_replace')
+    }
     const available = new Set([...base, ...accepted].map((item) => item.id))
     const remap = (id) => {
       const target = idMap.get(id) ?? id
@@ -3419,7 +3494,6 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (payload?.settings !== undefined && mode === 'replace') current.settings = normalizeSettings(payload.settings)
     if (active.privacy.auditLog !== false) current.audit.push({ at: now, actor: 'user', action: 'import', detail: `导入 ${accepted.length} 条（跳过 ${skipped}）` })
     await commitRecordState(previous, current)
-    const summary = { imported: accepted.length, skipped, ttlFilled, mode }
     await writeHooks.runAfter({
       action: 'import',
       actor: 'user',
@@ -3529,18 +3603,15 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         }
       }
     }
-    const candidates = current.items.filter((item) => {
+    const progressive = scopedPresentation && !fullInject && scope != null
+    const isCritical = item => item.pinned === true || TEMPLATE_LAYER_IDS.includes(item.layer)
+    const visible = current.items.filter((item) => {
       if (item.type !== 'memory') return false
       if (item.migration?.category && !item.migration.retention
         && ['persona', 'event', 'pitfall', 'reference', 'skill', 'asset'].includes(item.migration.category)) return false
       if (scope != null) {
         if (item.record != null || !isUsable(item, now) || !layerEnabled(active, item.layer)
           || !noteAvailable(item, scope, itemMap, now, resolveWorkspace)) return false
-        if (focusTerms !== null && item.pinned !== true && !TEMPLATE_LAYER_IDS.includes(item.layer)) {
-          if (focusTerms.length === 0) return false
-          const terms = digestCorpusTokens(item)
-          if (!focusTerms.some((word) => terms.has(word))) return false
-        }
         return true
       }
       if (item.status !== 'active' && item.status !== 'conflicted') return false
@@ -3553,6 +3624,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       // 2026-11-09：模板自带 L0/L1/L3 时，数据库里的同层记忆也照样注入（原先会被整层屏蔽）。
       return true
     })
+    const candidates = progressive ? selectProgressiveCandidates(visible, {
+      query: userQuery, isCritical,
+      lexicalMatch: item => focusTerms?.some(word => digestCorpusTokens(item).has(word)) ?? false,
+    }) : visible
     const queryTokens = selectQueryTokens(queryText, candidates, digestCorpusTokens)
     const stats = queryTokens.size > 0 ? corpusStats(candidates, digestCorpusTokens) : undefined
     const relevanceFor = digestScorer(queryTokens, stats)
@@ -3598,7 +3673,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (Number.isFinite(newer) && newer !== 0) return newer
       return 0
     })
-    const chosen = fullInject ? scored : scored.slice(0, budget.topN)
+    const chosen = fullInject || progressive ? scored : scored.slice(0, budget.topN)
     // 索引条目：正文压成一行要点，细节挂在关联记事本上，要细节时再取。
     const indexCount = chosen.filter((entry) => entry.item.indexMode === true).length
     // 指针要写清「细节在哪条记事本里」，标题现查即可（条目都在库里）。
@@ -3623,9 +3698,23 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       lines.push(`- [${entry.layer} ${layerLabel}·模板] ${entry.title}：${body}`)
       lineMeta.push({ ...entry, source: 'template', importance: null })
     }
+    const packed = progressive ? packProgressiveDigest(chosen.map(({ item }) => {
+      const refs = item.indexMode && Array.isArray(item.refs) ? item.refs.filter(id => noteTitleMap.has(id)) : []
+      const content = refs.length ? '详见 ' + refs.join('、') + '；' + item.content : item.content
+      return { item: { ...item, content }, critical: isCritical(item) }
+    }), budget) : null
+    const packedById = new Map(packed?.chunks.map(c => [c.id, c]) ?? [])
     let rank = -1
     for (const { item, relevance, relevanceRaw, matched } of chosen) {
       rank += 1
+      if (packed) {
+        const chunk = packedById.get(item.id)
+        if (chunk) {
+          lines.push(chunk.text)
+          lineMeta.push({ ...chunk, progressive: true, title: item.title, layer: item.layer, source: 'memory', importance: item.importance, relevance: relevanceRaw ?? relevance, matched })
+        }
+        continue
+      }
       // 命中标记：让模型一眼看出哪几条是「跟这一轮有关」，而不是又一份需要通读的背景资料。
       // 只沾上一个词不算——短查询里一个通用词就能拿到 0.5 的相对分，所以要求至少对上两个词。
       const hit = (relevanceRaw ?? relevance) >= hitBar && matched >= MIN_HIT_TOKENS
@@ -3662,8 +3751,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     let text
     let truncated = false
     const limit = fullInject ? FULL_INJECT_HARD_MAX : budget.maxChars
-    const omitted = []
-    if (scope != null && limit > 0) {
+    const omitted = [...(packed?.omitted ?? [])]
+    if (!progressive && scope != null && limit > 0) {
       let size = Math.min(header.length, limit)
       for (let index = 0; index < lines.length; index += 1) {
         if (size + lines[index].length + 1 <= limit) {
@@ -3882,11 +3971,12 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }, active)
       if (active.enhancement.mode === 'legacy') return legacy.text
       const result = collectRoute(scope, { now, full: active.prompt.fullInject !== false }, active)
-      const additional = (legacy.chunks ?? []).map(({ id, source, text }) => ({ id, source, text, hash: null, revision: null }))
+      const additional = (legacy.chunks ?? []).map(({ id, source, text, critical, progressive }) => ({ id, source, text, progressive, critical: critical || source === 'template', hash: null, revision: null }))
       if (legacy.header) additional.unshift({ text: legacy.header })
       if (legacy.notesIndex) additional.push({ text: legacy.notesIndex })
-      const scoped = renderRoute(result, active, FULL_INJECT_HARD_MAX, additional)
-      scoped.trace.omitted.push(...(legacy.omitted ?? []))
+      const progressive = active.enhancement.mode === 'scoped' && active.prompt.fullInject === false
+      const scoped = renderRoute(result, active, FULL_INJECT_HARD_MAX, additional, progressive ? legacy.omitted : [])
+      if (!progressive) scoped.trace.omitted.push(...(legacy.omitted ?? []))
       scoped.trace.overflow ||= scoped.trace.omitted.length > 0
       if (active.enhancement.mode === 'shadow') {
         rememberRouteTrace(scope, {
@@ -4999,6 +5089,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     // 数据
     exportData,
     importData: (...args) => serializeRecordWrite(() => importData(...args)),
+    previewRestore: (name) => serializeRecordWrite(() => previewRestore(name)),
+    restoreBackup: (...args) => serializeRecordWrite(() => restoreBackup(...args)),
     promptDigest,
     // 设置
     // 注意：这里刻意不调用 currentState()。存储打开时要读 storage.backupKeep，

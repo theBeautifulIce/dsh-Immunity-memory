@@ -181,6 +181,10 @@ try {
   const childResult = await tools.get('memory_context').execute({ query: '发版检查' }, { agent: child, allowedProjectIds: [projectId] })
   assert.ok(childResult.rules.some(({ id }) => id === shortId))
   await assert.rejects(tools.get('memory_write').execute({ record: {} }, { agent: child, allowedProjectIds: [projectId] }), { code: 'WRITE_FORBIDDEN' })
+  const { verifySurface } = await import('./bench-tool-surface.mjs')
+  const { registerTools } = await import(pathToFileURL(join(packageDir, 'lib/tools.js')))
+  const surfaces = await verifySurface(installed, registerTools)
+  console.log('Native executor tool declaration bytes:', Object.fromEntries(Object.entries(surfaces).map(([key, row]) => [key, row.bytes])))
   console.log('DSH real ToolsService and native executor passed admitted, empty, unknown, and read-only exposure checks with SystemPrompt and scoped evidence')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()
