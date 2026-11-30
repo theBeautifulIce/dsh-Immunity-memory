@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 
 import { createGoStore } from '../packages/memory-plugin/lib/go-store.js'
 import { createEngine } from '../packages/memory-plugin/lib/engine.js'
@@ -116,6 +117,48 @@ try {
     assert.ok(existsSync(backup.path))
     const list = await store.listBackups()
     assert.ok(list.length >= 1)
+  })
+
+  await test('Go 事务失败不在引擎重现，派生索引待修可重启恢复', async () => {
+    const settings = { storage: { engine: 'go', dir: join(WORK, 'fault-tests') } }
+    const makeStore = () => createGoStore(null, log, () => settings)
+    let backend = makeStore()
+    let db
+    try {
+      let local = await createEngine({ store: backend, initialSettings: settings, log })
+      db = new DatabaseSync(backend.path)
+      db.exec(`CREATE TRIGGER fail_authoritative BEFORE INSERT ON memories
+        WHEN NEW.title = 'failed authoritative row' BEGIN SELECT RAISE(ABORT, 'fault injected'); END;
+        CREATE TRIGGER fail_vectors BEFORE INSERT ON memory_vectors
+        BEGIN SELECT RAISE(ABORT, 'index fault injected'); END`)
+      const rejected = { title: 'failed authoritative row', content: 'Rejected payload', layer: 'L5', ttlDays: 5 }
+      await assert.rejects(local.createItem(rejected, 'user'))
+      assert.equal(local.listItems({ status: 'all' }).items.some((item) => item.title === rejected.title), false)
+      db.exec('DROP TRIGGER fail_authoritative')
+      await local.replaceSettings({ ...local.getSettings(), ui: { pageSize: 37 } })
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memories WHERE title = ?').get(rejected.title).n, 0)
+      const saved = await local.createItem({ content: 'Durable assembled item', layer: 'L4', ttlDays: 9 }, 'user')
+      assert.equal(backend.info().indexPending, true)
+      db.close()
+      db = undefined
+      await backend.close()
+      backend = makeStore()
+      local = await createEngine({ store: backend, initialSettings: settings, log })
+      assert.ok(local.getItem(saved.id))
+      assert.equal(backend.info().indexPending, true)
+      db = new DatabaseSync(backend.path)
+      db.exec('DROP TRIGGER fail_vectors')
+      db.close()
+      db = undefined
+      await backend.close()
+      backend = makeStore()
+      local = await createEngine({ store: backend, initialSettings: settings, log })
+      assert.ok(local.getItem(saved.id))
+      assert.equal(backend.info().indexPending, false)
+    } finally {
+      db?.close()
+      await backend.close()
+    }
   })
 
   console.log(`\n${passed} 项通过`)

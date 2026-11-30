@@ -15,15 +15,15 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 import { embed, DEFAULT_DIM, vectorToBuffer, bufferToVector } from './embeddings.js'
 import { ftsText, searchableText, tokenize } from './text.js'
-import { message } from './store.js'
+import { auditSignature, duplicateItemIds, message, newAuditEntries } from './store.js'
 
 export const DB_FILE = 'memory.sqlite3'
 export const LEGACY_JSON_FILE = 'store.json'
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 export const BACKUP_DIR = 'backups'
 
 const BASE_TABLES = [
@@ -112,6 +112,10 @@ const VECTOR_TABLE = `CREATE TABLE IF NOT EXISTS memory_vectors (
   updated_at TEXT NOT NULL
 )`
 
+const AMBIGUOUS_IDS = `SELECT id FROM (
+  SELECT id FROM memories UNION ALL SELECT id FROM events UNION ALL SELECT id FROM assets
+) GROUP BY id HAVING COUNT(*) > 1`
+
 /** 版本化迁移；每条迁移在事务里执行并记录。 */
 const MIGRATIONS = [
   {
@@ -126,6 +130,24 @@ const MIGRATIONS = [
     description: '语义索引向量表 memory_vectors',
     upgrade(database) {
       database.exec(VECTOR_TABLE)
+    },
+  },
+  {
+    version: 3,
+    description: '跨存储快照修订号',
+    upgrade(database) {
+      database.exec(`CREATE TABLE IF NOT EXISTS snapshot_revision (
+        id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO snapshot_revision VALUES (1, 0)`)
+      for (const table of ['memories', 'events', 'assets', 'config', 'changelog']) {
+        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+          database.exec(`CREATE TRIGGER IF NOT EXISTS snapshot_${table}_${operation}
+            AFTER ${operation} ON ${table} BEGIN
+              UPDATE snapshot_revision SET revision = revision + 1 WHERE id = 1;
+            END`)
+        }
+      }
     },
   },
 ]
@@ -166,6 +188,9 @@ export function createSqliteStore(ctx, log, getSettings) {
   let statements = new Map()
   let knownItems = new Map()
   let knownAudit = []
+  let hydrated = false
+  let revision = null
+  let indexPending = false
   let vectorReady = false
   let recoveredFrom = null
   let lastError = null
@@ -185,6 +210,8 @@ export function createSqliteStore(ctx, log, getSettings) {
     statements = new Map()
     knownItems = new Map()
     knownAudit = []
+    hydrated = false
+    revision = null
     vectorReady = false
   }
 
@@ -227,6 +254,7 @@ export function createSqliteStore(ctx, log, getSettings) {
   }
 
   const detectCapabilities = () => {
+    indexPending = readConfigValue(database, 'nodeIndexPending') === true
     try {
       database.prepare('SELECT count(*) FROM memory_vectors').get()
       vectorReady = true
@@ -239,8 +267,9 @@ export function createSqliteStore(ctx, log, getSettings) {
 
   const openDatabase = () => {
     mkdirSync(dirname(path), { recursive: true })
-    backupOnOpen(path, settingsOf()?.storage?.backupKeep ?? 3, log)
+    const existing = existsSync(path)
     database = new sqlite.DatabaseSync(path)
+    if (existing) backupOnOpen(database, path, settingsOf()?.storage?.backupKeep ?? 3, log)
     database.exec('PRAGMA journal_mode = WAL')
     database.exec('PRAGMA synchronous = NORMAL')
     database.exec('PRAGMA temp_store = MEMORY')
@@ -312,6 +341,7 @@ export function createSqliteStore(ctx, log, getSettings) {
           tables: tableStats(ensure()),
           recoveredFrom,
           lastError,
+          indexPending,
         }
       } catch {
         return { engine: 'sqlite', path, dir: dirname(path), exists: false, bytes: 0, modifiedAt: null, fts: false, vectors: vectorReady, tables: null, lastError }
@@ -319,6 +349,10 @@ export function createSqliteStore(ctx, log, getSettings) {
     },
     raw() {
       return ensure()
+    },
+    acceptHydratedState(state) {
+      hydrated = true
+      knownItems = new Map(state.items.map((item) => [item.id, itemSignature(item)]))
     },
     /**
      * 与某条目直接相连的边：自动 related 与人工 manual 都在这里。
@@ -348,64 +382,106 @@ export function createSqliteStore(ctx, log, getSettings) {
     },
     read() {
       const db = ensure()
-      const state = readAll(db)
+      db.exec('BEGIN')
+      let state
+      try {
+        state = readAll(db)
+        revision = snapshotRevision(db)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
       if (state !== undefined) {
-        ensureRelatedEdges(db, state.items, log)
+        const quarantine = duplicateItemIds(state.items)
+        knownItems = new Map(state.items.filter((item) => !quarantine.has(item.id)).map((item) => [item.id, itemSignature(item)]))
+        knownAudit = state.audit.map(auditSignature)
+        ensureRelatedEdges(db, state.items.filter((item) => !quarantine.has(item.id)), log)
         return state
       }
       const legacy = readLegacyJson(dirname(path))
       if (legacy === undefined) return undefined
-      try {
-        store.write(legacy)
-        log('info', `已把旧的 JSON 记忆库迁移进 SQLite：${legacy.items.length} 条`)
-        return readAll(db)
-      } catch (error) {
-        log('warn', `迁移旧 JSON 记忆库失败：${message(error)}`)
-        return legacy
-      }
+      store.write(legacy)
+      log('info', `已把旧的 JSON 记忆库迁移进 SQLite：${legacy.items.length} 条`)
+      return store.read()
     },
-    /** 按行签名做增量写入：新增/变更 upsert，消失的 delete；同步维护语义向量。 */
-    write(state) {
+    /** 条目与必需元数据在同一事务提交。 */
+    write(state, { replaceAudit = false } = {}) {
       const db = ensure()
-      const settings = settingsOf() ?? {}
-      const wantVectors = settings.retrieval?.semantic !== false
-      db.exec('BEGIN')
+      const audit = Array.isArray(state.audit) ? state.audit : []
+      db.exec('BEGIN IMMEDIATE')
       try {
+        const durableRevision = snapshotRevision(db)
+        if (revision !== null && durableRevision !== revision) {
+          throw Object.assign(new Error('记忆库快照已经更新，请重新加载'), { code: 'REVISION_CONFLICT' })
+        }
+        const quarantine = new Set(db.prepare(AMBIGUOUS_IDS).all().map(({ id }) => id))
+        const items = (Array.isArray(state.items) ? state.items : []).filter((item) => !quarantine.has(item.id))
+        if (duplicateItemIds(items).size > 0) throw new Error('Snapshot contains duplicate item IDs')
+        const nextItems = new Map(items.map((item) => [item.id, itemSignature(item)]))
         writeConfig(db, 'settings', state.settings ?? {})
-        writeConfig(db, 'meta', state.meta ?? {})
+        const { legacyOptimization, ...meta } = state.meta ?? {}
+        writeConfig(db, 'meta', meta)
         writeConfig(db, 'createdAt', state.createdAt ?? new Date().toISOString())
         writeConfig(db, 'version', state.version ?? SCHEMA_VERSION)
 
-        const items = Array.isArray(state.items) ? state.items : []
-        const seen = new Set()
-        for (const item of items) {
-          seen.add(item.id)
-          const signature = itemSignature(item)
-          if (knownItems.get(item.id) === signature) continue
-          upsertItem(db, item)
-          if (wantVectors && vectorReady) upsertVector(db, item)
-          knownItems.set(item.id, signature)
+        const changed = items.filter((item) => knownItems.get(item.id) !== nextItems.get(item.id))
+        for (const item of changed) upsertItem(db, item)
+        const deleted = [...knownItems.keys()].filter((id) => !quarantine.has(id) && !nextItems.has(id))
+        for (const id of deleted) deleteItem(db, id)
+        if ((changed.length || deleted.length) && db.prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items_fts'",
+        ).get()) writeConfig(db, 'itemIndexPending', true)
+        syncConflictEdges(db, changed, quarantine)
+        const keepAudit = hydrated && !replaceAudit
+        const additions = keepAudit ? newAuditEntries(audit, knownAudit)
+          .filter((entry) => !quarantine.has(entry.change?.itemId)) : []
+        if (keepAudit) {
+          for (const entry of additions) {
+            insertAudit(db, entry)
+          }
+        } else {
+          appendAudit(db, audit, knownAudit, quarantine)
         }
-        for (const id of [...knownItems.keys()]) {
-          if (seen.has(id)) continue
-          deleteItem(db, id)
-          if (vectorReady) run('DELETE FROM memory_vectors WHERE id = ?', id)
-          knownItems.delete(id)
+
+        let nextIndexPending = indexPending
+        db.exec('SAVEPOINT derived_indexes')
+        try {
+          if (vectorReady) {
+            if (indexPending) db.exec(`DELETE FROM memory_vectors WHERE id NOT IN (${AMBIGUOUS_IDS})`)
+            else for (const id of deleted) run('DELETE FROM memory_vectors WHERE id = ?', id)
+            if (settingsOf()?.retrieval?.semantic !== false) {
+              for (const item of items) {
+                if (indexPending || knownItems.get(item.id) !== nextItems.get(item.id)) upsertVector(db, item)
+              }
+            }
+          }
+          syncRelatedEdges(db, items)
+          if (indexPending) {
+            run("DELETE FROM config WHERE key = 'nodeIndexPending'")
+            nextIndexPending = false
+          }
+        } catch (error) {
+          db.exec('ROLLBACK TO derived_indexes')
+          relatedSignatures.delete(db)
+          writeConfig(db, 'nodeIndexPending', true)
+          nextIndexPending = true
+          log('warn', `派生索引待重建：${message(error)}`)
         }
-        syncRelationships(db, items)
-        appendAudit(db, Array.isArray(state.audit) ? state.audit : [], knownAudit)
-        knownAudit = (state.audit ?? []).map(auditSignature)
+        db.exec('RELEASE derived_indexes')
+        const nextRevision = snapshotRevision(db)
         db.exec('COMMIT')
+        revision = nextRevision
+        indexPending = nextIndexPending
+        knownItems = nextItems
+        knownAudit = keepAudit ? [...knownAudit, ...additions.map(auditSignature)] : audit.map(auditSignature)
         return new Date().toISOString()
       } catch (error) {
-        try {
-          db.exec('ROLLBACK')
-        } catch {
-          /* 事务可能已结束 */
-        }
+        db.exec('ROLLBACK')
+        relatedSignatures.delete(db)
         lastError = `写入 SQLite 失败：${message(error)}`
         log('warn', lastError)
-        return retryWrite(state, db, error)
+        throw error
       }
     },
     /** 读取一批条目的向量（缺失的跳过）。 */
@@ -426,12 +502,17 @@ export function createSqliteStore(ctx, log, getSettings) {
     rebuildIndexes(items) {
       const db = ensure()
       if (!vectorReady) return { fts: false, vectors: false, items: items.length }
-      db.exec('BEGIN')
+      db.exec('BEGIN IMMEDIATE')
       try {
-        db.exec('DELETE FROM memory_vectors')
-        for (const item of items) upsertVector(db, item)
+        db.exec(`DELETE FROM memory_vectors WHERE id NOT IN (${AMBIGUOUS_IDS})`)
+        const quarantine = new Set(db.prepare(AMBIGUOUS_IDS).all().map(({ id }) => id))
+        for (const item of items) if (!quarantine.has(item.id)) upsertVector(db, item)
+        syncRelatedEdges(db, items.filter((item) => !quarantine.has(item.id)))
+        run("DELETE FROM config WHERE key = 'nodeIndexPending'")
+        const nextRevision = snapshotRevision(db)
         db.exec('COMMIT')
-        knownItems = new Map(items.map((item) => [item.id, itemSignature(item)]))
+        revision = nextRevision
+        indexPending = false
         return { fts: false, vectors: true, items: items.length }
       } catch (error) {
         try {
@@ -457,14 +538,10 @@ export function createSqliteStore(ctx, log, getSettings) {
       const db = ensure()
       const dir = join(dirname(path), BACKUP_DIR)
       mkdirSync(dir, { recursive: true })
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-      const target = join(dir, `backup_${stamp}_${tag}.sqlite3`)
-      try {
-        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-      } catch {
-        /* 忽略 */
-      }
-      copyFileSync(path, target)
+      const stamp = new Date().toISOString().replace(/[^0-9]/g, '')
+      const safeTag = String(tag).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60)
+      const target = join(dir, `backup_${stamp}_${randomUUID().slice(0, 8)}_${safeTag.slice(0, 16)}.sqlite3`)
+      db.prepare('VACUUM INTO ?').run(target)
       pruneBackups(dir, settingsOf()?.storage?.backupKeep ?? 10)
       return { path: target, bytes: statSync(target).size, tag }
     },
@@ -500,7 +577,8 @@ export function createSqliteStore(ctx, log, getSettings) {
       if (total <= maxItems) return { removed: 0, total }
       const excess = total - Math.floor(maxItems * 0.9)
       const rows = db.prepare(
-        `SELECT id FROM memories WHERE layer IN ('L6','L7') AND status = 'active' ORDER BY created_at ASC LIMIT ?`,
+        `SELECT id FROM memories WHERE layer IN ('L6','L7') AND status = 'active'
+         AND id NOT IN (${AMBIGUOUS_IDS}) ORDER BY created_at ASC LIMIT ?`,
       ).all(excess)
       for (const row of rows) {
         deleteItem(db, row.id)
@@ -533,37 +611,15 @@ export function createSqliteStore(ctx, log, getSettings) {
     },
   }
 
-  const retryWrite = (state, db, firstError) => {
-    try {
-      db.exec('BEGIN IMMEDIATE')
-      const items = Array.isArray(state.items) ? state.items : []
-      const seen = new Set(items.map((item) => item.id))
-      for (const item of items) {
-        upsertItem(db, item)
-        if (vectorReady && (settingsOf()?.retrieval?.semantic ?? true)) upsertVector(db, item)
-        knownItems.set(item.id, itemSignature(item))
-      }
-      for (const id of [...knownItems.keys()]) {
-        if (seen.has(id)) continue
-        deleteItem(db, id)
-        if (vectorReady) run('DELETE FROM memory_vectors WHERE id = ?', id)
-        knownItems.delete(id)
-      }
-      syncRelationships(db, items)
-      db.exec('COMMIT')
-      log('info', 'SQLite 写入在 busy 重试后成功')
-      return new Date().toISOString()
-    } catch (retryError) {
-      lastError = `SQLite 写入重试仍失败：${message(retryError)}（首次：${message(firstError)}）`
-      log('error', lastError)
-      throw retryError
-    }
-  }
 
   return store
 }
 
 // ------------------------------------------------------------------ 读写实现 --
+
+function snapshotRevision(database) {
+  return database.prepare('SELECT revision FROM snapshot_revision WHERE id = 1').get().revision
+}
 
 function readAll(database) {
   const configCount = database.prepare('SELECT COUNT(*) AS n FROM config').get()?.n ?? 0
@@ -586,7 +642,19 @@ function readAll(database) {
     const related = conflicts.get(item.id) ?? []
     if (related.length > 0) item.conflicts = [...new Set([...(item.conflicts ?? []), ...related])]
   }
-  const audit = database.prepare('SELECT * FROM changelog ORDER BY timestamp ASC').all().map((row) => {
+  const audit = database.prepare('SELECT * FROM changelog ORDER BY timestamp ASC').all().map(rowFromAudit)
+  return {
+    version: readConfigValue(database, 'version') ?? SCHEMA_VERSION,
+    createdAt: readConfigValue(database, 'createdAt') ?? new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    settings: readConfigValue(database, 'settings') ?? {},
+    items,
+    audit,
+    meta: readMetaWithLegacyProjection(database, items),
+  }
+}
+
+function rowFromAudit(row) {
     const change = parseChangeDetails(row.change_details)
     if (change !== null && typeof change === 'object' && typeof change.itemId === 'string') {
       return {
@@ -604,16 +672,21 @@ function readAll(database) {
       detail: row.reason ?? row.change_details ?? '',
       actor: row.triggered_by ?? 'system',
     }
-  })
-  return {
-    version: readConfigValue(database, 'version') ?? SCHEMA_VERSION,
-    createdAt: readConfigValue(database, 'createdAt') ?? new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    settings: readConfigValue(database, 'settings') ?? {},
-    items,
-    audit,
-    meta: readConfigValue(database, 'meta') ?? {},
-  }
+}
+
+function readMetaWithLegacyProjection(database, items) {
+  const meta = readConfigValue(database, 'meta') ?? {}
+  const exists = database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'legacy_memory_review'").get()
+  if (!exists) return meta
+  const row = database.prepare('SELECT payload FROM legacy_memory_review WHERE id = 1').get()
+  const projection = row && parseChangeDetails(row.payload)
+  if (!Array.isArray(projection?.entries)) return meta
+  const eligible = new Map(items.filter((item) => !item.record && item.pinned !== true
+    && !['L0', 'L1', 'L3'].includes(item.layer) && !item.source?.orchestra).map((item) => [
+    item.id, createHash('sha256').update(`${item.title}\0${item.content}`).digest('hex'),
+  ]))
+  const entries = projection.entries.filter((entry) => entry.itemDigest && eligible.get(entry.itemId) === entry.itemDigest)
+  return { ...meta, legacyOptimization: { ...projection, entries } }
 }
 
 function readConfigValue(database, key) {
@@ -668,6 +741,8 @@ function rowFromMemory(row) {
     version: metadata.version ?? 1,
     conflicts: Array.isArray(metadata.conflicts) ? metadata.conflicts : [],
     duplicateOf: metadata.duplicateOf,
+    record: metadata.record ?? undefined,
+    migration: metadata.migration ?? undefined,
   }
 }
 
@@ -684,20 +759,22 @@ function rowFromEvent(row) {
     layer: 'L5',
     notebook: 'daily',
     title: row.title ?? '',
-    content: payload.content ?? row.summary ?? '',
+    content: typeof payload?.content === 'string' && (payload.itemDetails || payload.content === row.summary)
+      ? payload.content : row.content || row.summary || '',
     tags: safeJson(row.tags, []),
     importance: clampImportance((row.importance ?? 0.5) * 10),
     status: 'active',
     pinned: false,
     ttlDays: null,
     expiresAt: null,
-    source: { kind: 'user', sessionId: row.session_id ?? null, workspace: null },
+    source: { kind: 'user', sessionId: row.session_id ?? null, workspace: null, scopeUnassigned: true },
     createdAt: row.timestamp,
     updatedAt: row.timestamp,
     lastAccessAt: row.timestamp,
     accessCount: 0,
     version: 1,
     conflicts: [],
+    ...readNoteDetails(payload?.itemDetails),
   }
 }
 
@@ -721,14 +798,28 @@ function rowFromAsset(row) {
     pinned: data.pinned === true,
     ttlDays: null,
     expiresAt: null,
-    source: { kind: 'user', sessionId: null, workspace: null },
+    source: { kind: 'user', sessionId: null, workspace: null, scopeUnassigned: true },
     createdAt: row.created_at,
     updatedAt: data.updatedAt ?? row.created_at,
     lastAccessAt: row.last_used ?? row.created_at,
     accessCount: row.usage_count ?? 0,
     version: data.version ?? 1,
     conflicts: [],
+    ...readNoteDetails(data.itemDetails),
   }
+}
+
+function readNoteDetails(details) {
+  if (!details || typeof details !== 'object') return {}
+  const { id, type, notebook, title, content, tags, createdAt, importance, ...metadata } = details
+  return metadata
+}
+
+function notePayload(item, importance) {
+  return JSON.stringify({
+    content: item.content ?? '', importance, status: item.status, updatedAt: item.updatedAt,
+    version: item.version, pinned: item.pinned === true, itemDetails: readNoteDetails(item),
+  })
 }
 
 // 读库里已有的「能回答什么问题」，读不到就返回空数组（不抛，脏数据也不阻断写入）。
@@ -745,6 +836,11 @@ function readStoredQuestions(database, id) {
 
 function upsertItem(database, item) {
   const priority = clampImportance(item.importance) / 10
+  const table = item.type === 'note' && item.notebook === 'daily' ? 'events'
+    : item.type === 'note' && item.notebook === 'asset' ? 'assets' : 'memories'
+  for (const other of ['memories', 'events', 'assets']) {
+    if (other !== table) database.prepare(`DELETE FROM ${other} WHERE id = ?`).run(item.id)
+  }
   if (item.type === 'note' && item.notebook === 'daily') {
     database.prepare('DELETE FROM events WHERE id = ?').run(item.id)
     database.prepare(
@@ -756,7 +852,7 @@ function upsertItem(database, item) {
       'daily',
       item.title ?? '',
       item.content ?? '',
-      JSON.stringify({ content: item.content ?? '' }),
+      notePayload(item, priority),
       JSON.stringify(item.tags ?? []),
       JSON.stringify([]),
       priority,
@@ -775,7 +871,7 @@ function upsertItem(database, item) {
       item.title ?? '',
       item.content ?? '',
       'low',
-      JSON.stringify({ content: item.content ?? '', importance: priority, status: item.status, updatedAt: item.updatedAt, version: item.version, pinned: item.pinned === true }),
+      notePayload(item, priority),
       JSON.stringify({}),
       item.createdAt ?? new Date().toISOString(),
       item.lastAccessAt ?? null,
@@ -809,6 +905,8 @@ function upsertItem(database, item) {
     version: item.version ?? 1,
     conflicts: item.conflicts ?? [],
     duplicateOf: item.duplicateOf,
+    record: item.record,
+    migration: item.migration,
   }
   database.prepare(
     `INSERT INTO memories (id, layer, type, title, content, metadata, created_at, updated_at, last_accessed, access_count, importance_score, confidence, freshness_period, status)
@@ -840,7 +938,8 @@ function deleteItem(database, id) {
   database.prepare('DELETE FROM memories WHERE id = ?').run(id)
   database.prepare('DELETE FROM events WHERE id = ?').run(id)
   database.prepare('DELETE FROM assets WHERE id = ?').run(id)
-  database.prepare('DELETE FROM relationships WHERE source_id = ? OR target_id = ?').run(id, id)
+  database.prepare(`DELETE FROM relationships WHERE (source_id = ? OR target_id = ?)
+    AND source_id NOT IN (${AMBIGUOUS_IDS}) AND target_id NOT IN (${AMBIGUOUS_IDS})`).run(id, id)
 }
 
 /** 向量行：内容签名变化才重算。 */
@@ -855,11 +954,13 @@ function upsertVector(database, item) {
   ).run(item.id, DEFAULT_DIM, vectorToBuffer(vector), signature, new Date().toISOString())
 }
 
-function syncRelationships(database, items) {
+function syncConflictEdges(database, items, quarantine) {
   for (const item of items) {
     const conflicts = Array.isArray(item.conflicts) ? item.conflicts : []
-    database.prepare("DELETE FROM relationships WHERE source_id = ? AND edge_type = 'conflict'").run(item.id)
+    database.prepare(`DELETE FROM relationships WHERE source_id = ? AND edge_type = 'conflict'
+      AND target_id NOT IN (${AMBIGUOUS_IDS})`).run(item.id)
     for (const target of conflicts) {
+      if (quarantine.has(target)) continue
       try {
         database.prepare(
           `INSERT INTO relationships (id, source_id, target_id, edge_type, weight, created_at, metadata)
@@ -870,7 +971,6 @@ function syncRelationships(database, items) {
       }
     }
   }
-  syncRelatedEdges(database, items)
 }
 
 // 自动建边的规模上限：超过就不重建（保留上一次的图），避免每次保存都做全量两两比较。
@@ -897,6 +997,11 @@ function ensureRelatedEdges(database, items, log) {
   }
 }
 
+function deleteRelatedEdges(database) {
+  database.prepare(`DELETE FROM relationships WHERE edge_type = 'related'
+    AND source_id NOT IN (${AMBIGUOUS_IDS}) AND target_id NOT IN (${AMBIGUOUS_IDS})`).run()
+}
+
 /**
  * 自动建边：把「用同一批罕见词讲同一件事」的条目连成 related 边。
  *
@@ -914,7 +1019,7 @@ function syncRelatedEdges(database, items) {
   relatedSignatures.set(database, signature)
   if (usable.length < 2) {
     // 条目被删到只剩一条时，旧的 related 边就成了指向空气的悬空关系。
-    database.prepare("DELETE FROM relationships WHERE edge_type = 'related'").run()
+    deleteRelatedEdges(database)
     return
   }
   const n = usable.length
@@ -976,7 +1081,7 @@ function syncRelatedEdges(database, items) {
     `INSERT INTO relationships (id, source_id, target_id, edge_type, weight, created_at, metadata)
      VALUES (?, ?, ?, 'related', ?, ?, '{}')`,
   )
-  database.prepare("DELETE FROM relationships WHERE edge_type = 'related'").run()
+  deleteRelatedEdges(database)
   // 每对只落一行：双向各存一条的话，反查时两端各命中一次，界面上同一条关联会出现两遍。
   // 邻接表按节点各留前 N 条，这里取两侧并集，避免丢掉只出现在一端的关系。
   const pairs = new Map()
@@ -1076,19 +1181,19 @@ function removeManualLink(database, sourceId, targetId) {
   return Number(result?.changes ?? 0)
 }
 
-function auditSignature(entry) {
-  return `${entry.at}|${entry.action}|${entry.change?.itemId ?? ''}|${entry.change?.operation ?? ''}`
-}
-
-function appendAudit(database, audit, knownAudit) {
+function appendAudit(database, audit, knownAudit, quarantine) {
   const unchanged = audit.length >= knownAudit.length
     && knownAudit.every((entry, index) => audit[index] !== undefined && auditSignature(audit[index]) === entry)
   if (unchanged) {
-    for (const entry of audit.slice(knownAudit.length)) insertAudit(database, entry)
+    for (const entry of audit.slice(knownAudit.length)) {
+      if (!quarantine.has(entry.change?.itemId)) insertAudit(database, entry)
+    }
     return
   }
-  database.prepare('DELETE FROM changelog').run()
-  for (const entry of audit) insertAudit(database, entry)
+  database.prepare(`DELETE FROM changelog WHERE target_id NOT IN (${AMBIGUOUS_IDS})`).run()
+  for (const entry of audit) {
+    if (!quarantine.has(entry.change?.itemId)) insertAudit(database, entry)
+  }
 }
 
 function insertAudit(database, entry) {
@@ -1111,25 +1216,7 @@ function insertAudit(database, entry) {
 }
 
 function itemSignature(item) {
-  return [
-    item.updatedAt ?? '',
-    item.version ?? 1,
-    item.accessCount ?? 0,
-    item.status ?? '',
-    item.importance ?? 5,
-    item.pinned === true ? 1 : 0,
-    item.expiresAt ?? '',
-    JSON.stringify(item.conflicts ?? []),
-    JSON.stringify(item.source ?? null),
-    item.key ?? '',
-    JSON.stringify(item.supersedes ?? []),
-    item.supersededBy ?? '',
-    item.title ?? '',
-    (item.content ?? '').length,
-    // 问法与标签只能靠「内容变了」触发写入，漏在这里就只能等别的字段一起变才落库。
-    JSON.stringify(item.questions ?? []),
-    JSON.stringify(item.tags ?? []),
-  ].join('|')
+  return JSON.stringify(item)
 }
 
 function tableStats(database) {
@@ -1176,7 +1263,7 @@ function clampImportance(value) {
 }
 
 /** 打开前把上一次的数据库留一份，保留 N 份。 */
-function backupOnOpen(path, keep, log) {
+function backupOnOpen(database, path, keep, log) {
   const count = Number.isFinite(keep) ? Math.max(0, Math.min(20, Math.trunc(keep))) : 0
   if (count === 0 || !existsSync(path)) return
   for (let index = count; index >= 2; index -= 1) {
@@ -1189,7 +1276,14 @@ function backupOnOpen(path, keep, log) {
     }
   }
   try {
-    copyFileSync(path, `${path}.bak-1`)
+    const target = `${path}.bak-1`
+    const pending = `${target}.${randomUUID().slice(0, 8)}.tmp`
+    try {
+      database.prepare('VACUUM INTO ?').run(pending)
+      renameSync(pending, target)
+    } finally {
+      rmSync(pending, { force: true })
+    }
   } catch (error) {
     log('warn', `备份 SQLite 失败：${message(error)}`)
   }

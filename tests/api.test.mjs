@@ -5,14 +5,15 @@
  */
 import assert from 'node:assert/strict'
 import { createServer, request } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createStore } from '../packages/memory-plugin/lib/store.js'
+import { createStore, lockSnapshot } from '../packages/memory-plugin/lib/store.js'
 import { createEngine } from '../packages/memory-plugin/lib/engine.js'
 import { API_PATH, LEGACY_API_PATH, mountApi } from '../packages/memory-plugin/lib/api.js'
 import { normalizeSettings } from '../packages/memory-plugin/lib/settings.js'
+import { createNotebookNavigation } from '../packages/memory-plugin/lib/notebook-navigation.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-api-'))
 process.on('exit', () => rmSync(sandbox, { recursive: true, force: true }))
@@ -25,13 +26,16 @@ const engine = await createEngine({ store, initialSettings: normalizeSettings({}
 ref.engine = engine
 
 const routes = []
+const signedSession = 'dsh-test-session=approved'
+const profileDirectory = join(sandbox, 'profile-A')
+const authorize = (req) => req.headers.cookie === signedSession ? undefined : 401
 const fakeWebServer = {
   register(route) {
     routes.push(route)
     return () => {}
   },
 }
-mountApi(fakeWebServer, engine, log)
+mountApi(fakeWebServer, engine, log, { authorize, profileDirectory })
 assert.equal(routes.length, 1)
 assert.equal(routes[0].kind, 'prefix')
 assert.equal(routes[0].path, API_PATH)
@@ -44,7 +48,7 @@ const url = `http://127.0.0.1:${port}${API_PATH}`
 async function call(method, params) {
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', cookie: signedSession },
     body: JSON.stringify({ method, params: params ?? {} }),
   })
   const body = await response.json()
@@ -85,6 +89,18 @@ async function test(title, run) {
 }
 
 try {
+  await test('可信 localhost 仍需认证，未认证请求既无法读取也无法签发证据', async () => {
+    for (const method of ['bootstrap', 'items.list', 'records.evidence', 'records.review', 'records.review.batch',
+      'notebooks.navigation.get', 'notebooks.navigation.save']) {
+      const denied = await rawPost({}, { method, params: {} })
+      assert.equal(denied.status, 401)
+      assert.equal(JSON.parse(denied.text).error.code, 'authentication_required')
+      assert.equal(JSON.parse(denied.text).value, undefined)
+    }
+    const forged = await rawPost({ cookie: 'dsh-test-session=forged' }, { method: 'records.evidence' })
+    assert.equal(forged.status, 401)
+  })
+
   await test('bootstrap 一次拿到设置、表单元数据与统计', async () => {
     const { status, body } = await call('bootstrap')
     assert.equal(status, 200)
@@ -205,14 +221,24 @@ try {
     assert.equal(deleted.body.value.list.some((entry) => entry.id === id), false)
   })
 
-  await test('pitfalls.record / check 可记录并检索踩坑', async () => {
+  await test('踩坑可记录、从统一目录打开、编辑并检索', async () => {
     const recorded = await call('pitfalls.record', {
       problem: '接口测试：重复安装插件后接口路径冲突',
       cause: '旧前缀路由仍被上一代实例占用',
       solution: '改用带版本号的 API_PATH，并保留旧前缀兼容探测',
       prevention: '升级时同时验证新旧前缀',
     })
-    assert.equal(recorded.body.value.item.notebook, 'pitfall')
+    const item = recorded.body.value.item
+    assert.equal(item.notebook, 'pitfall')
+    const listed = await call('notes.index', { notebook: 'pitfall' })
+    assert.ok(listed.body.value.items.some(({ id }) => id === item.id))
+    const opened = await call('items.get', { id: item.id })
+    assert.equal(opened.body.value.item.pitfallStructured, true)
+    const updated = await call('pitfalls.update', {
+      id: item.id, expectedVersion: item.version, prevention: '升级后复测兼容接口',
+    })
+    assert.equal(updated.body.value.item.id, item.id)
+    assert.equal(updated.body.value.item.pitfall.prevention, '升级后复测兼容接口')
     const checked = await call('pitfalls.check', { query: '接口路径冲突 重复安装' })
     assert.equal(checked.body.value.found, true)
     assert.ok(checked.body.value.items.length >= 1)
@@ -255,14 +281,14 @@ try {
     }
     const fakeStore = { dir: join(sandbox, 'fake-logs'), listBackups: async () => [{ name: 'backup-x.sqlite3' }] }
     const inner = []
-    mountApi({ register: (route) => { inner.push(route); return () => {} } }, fakeEngine, log, { store: fakeStore })
+    mountApi({ register: (route) => { inner.push(route); return () => {} } }, fakeEngine, log, { store: fakeStore, authorize })
     const fakeServer = createServer((req, res) => inner[0].handler(req, res))
     await new Promise((resolve) => fakeServer.listen(0, '127.0.0.1', resolve))
     try {
       const port = fakeServer.address().port
       const response = await fetch(`http://127.0.0.1:${port}${API_PATH}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', cookie: signedSession },
         body: JSON.stringify({ method: 'diagnostics.bundle', params: {} }),
       })
       const body = await response.json()
@@ -382,10 +408,177 @@ try {
   })
 
   await test('同源 GET 兜底也能读状态', async () => {
-    const response = await fetch(`${url}/status`)
+    const response = await fetch(`${url}/status`, { headers: { cookie: signedSession } })
     const body = await response.json()
     assert.equal(body.ok, true)
     assert.equal(body.value.version, 1)
+  })
+
+  await test('已登录管理页可签发证据，结构化校验返回字段，GET 不能写入', async () => {
+    const denied = await fetch(`${url}/records.evidence`, { headers: { cookie: signedSession } })
+    assert.equal(denied.status, 405)
+    const evidence = await call('records.evidence', {
+      workspace: 'D:/memory-api-project', quote: '在本项目登记此次发布技能和验收步骤。', reason: '人工核验',
+    })
+    assert.equal(evidence.status, 200)
+    const record = { schemaVersion: 2, kind: 'skill', key: 'release.routine', scope: 'project',
+      summary: '发布技能', evidenceRefs: [evidence.body.value.evidenceRef],
+      payload: { triggers: ['发布'], excludes: [], prerequisites: [], checks: ['查看报告'], assetKeys: [] } }
+    const invalid = await call('items.create', { workspace: 'D:/memory-api-project', record })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error.path, '/record/payload/steps')
+    const created = await call('items.create', { workspace: 'D:/memory-api-project',
+      record: { ...record, payload: { ...record.payload, steps: ['打开发布报告'] } } })
+    assert.equal(created.status, 200)
+    assert.equal(created.body.value.state, 'candidate')
+    const reviewed = await call('records.review', { id: created.body.value.itemId,
+      action: 'adopt', expectedRevision: created.body.value.revision, checksPassed: true, reason: '报告已复核' })
+    assert.equal(reviewed.status, 200)
+    assert.equal(reviewed.body.value.state, 'active')
+  })
+
+  await test('批量审核逐条校验作用域和修订、可单独重试、成功回执持久化', async () => {
+    assert.equal((await fetch(`${url}/records.review.batch`, { headers: { cookie: signedSession } })).status, 405)
+    const workspace = 'D:/batch-review-project'
+    const evidence = await call('records.evidence', { workspace, quote: '隔离批量审批测试来源。', reason: '测试存证' })
+    const create = async (kind, key, payload) => {
+      const { status, body } = await call('items.create', { workspace, record: {
+        schemaVersion: 2, kind, key, scope: 'project', summary: key, evidenceRefs: [evidence.body.value.evidenceRef], payload,
+      } })
+      assert.equal(status, 200, JSON.stringify(body))
+      assert.equal(body.value.state, 'candidate')
+      const record = engine.getItem(body.value.itemId).record
+      return { id: body.value.itemId, scopeId: record.scopeId, expectedRevision: record.revision }
+    }
+    const skill = await create('skill', 'batch.skill', { triggers: ['批次'], steps: ['核对资料'],
+      excludes: [], prerequisites: [], checks: ['核验证据'], assetKeys: ['batch.asset'] })
+    const asset = await create('asset', 'batch.asset', { locatorKind: 'repo_path', locator: 'reports/batch.md',
+      usage: '审核', inputs: [], check: '核对报告' })
+    const foreign = await create('project', 'batch.scope', { goal: '核对项目范围', status: 'active', next: [] })
+    const stale = await create('project', 'batch.stale', { goal: '核对最新修订', status: 'active', next: [] })
+    const request = { batchId: 'exercise-review-1', action: 'adopt', reason: '按条审核项目候选', entries: [
+      { ...skill, checksPassed: true }, asset, { ...foreign, scopeId: 'other-project' }, { ...stale, expectedRevision: 99 },
+    ] }
+    const run = async (params) => {
+      const response = await call('records.review.batch', params)
+      assert.equal(response.status, 200, JSON.stringify(response.body))
+      assert.equal(response.body.value.batchId, params.batchId)
+      return response.body.value.results
+    }
+    const results = await run(request)
+    assert.deepEqual(results.map(({ outcome }) => outcome), ['failed', 'active', 'failed', 'failed'])
+    assert.deepEqual(results.map(({ errors }) => errors[0]?.code), ['EVIDENCE_INVALID', undefined, 'SCOPE_MISMATCH', 'REVISION_CONFLICT'])
+    const approveSkill = await run({ ...request, entries: [request.entries[0]] })
+    assert.equal(approveSkill[0].state, 'active')
+    assert.equal(engine.getItem(skill.id).record.review.checksPassed, true)
+    assert.equal(engine.getItem(asset.id).record.review.batchId, request.batchId)
+    const replay = await run(request)
+    assert.deepEqual(replay.map(({ outcome }) => outcome), ['replayed', 'replayed', 'failed', 'failed'])
+    assert.equal(engine.getItem(asset.id).record.revision, asset.expectedRevision + 1)
+    assert.equal(engine.getItem(foreign.id).record.state, 'candidate')
+    assert.equal(engine.getItem(stale.id).record.state, 'candidate')
+    const audit = (await call('audit.list', { limit: 50 })).body.value.audit
+    assert.equal(audit.filter(({ action, detail }) => action === 'record.adopt' && detail.includes(request.batchId)).length, 2)
+    assert.ok(audit.some(({ action, detail }) => action === 'record.review.failed' && detail.includes(request.batchId)
+      && detail.includes(foreign.id) && detail.includes('SCOPE_MISMATCH')))
+    const conflicting = await run({ ...request, reason: '不同理由', entries: [asset] })
+    assert.equal(conflicting[0].errors[0].code, 'IDEMPOTENCY_CONFLICT')
+    const rejected = await run({ ...request, batchId: 'exercise-review-2', action: 'reject', entries: [foreign, stale] })
+    assert.deepEqual(rejected.map(({ state }) => state), ['rejected', 'rejected'])
+    assert.equal((await call('records.review.batch', { ...request, action: 'revoke' })).status, 400)
+    assert.equal((await call('records.review.batch', { ...request, entries: [asset, asset] })).status, 400)
+    await assert.rejects(engine.reviewRecordsBatch(request, 'agent'), { code: 'WRITE_FORBIDDEN' })
+    const restarted = await createEngine({ store, initialSettings: normalizeSettings({}), log })
+    const persisted = await restarted.reviewRecordsBatch({ ...request, entries: [asset] }, 'user')
+    assert.equal(persisted.results[0].outcome, 'replayed')
+    assert.equal(restarted.getItem(asset.id).record.revision, asset.expectedRevision + 1)
+  })
+
+  await test('项目续做使用受认证的精确 ID，按 profile 和记忆库隔离并清理失效记录', async () => {
+    const storageIdentity = engine.status().storage.path
+    const base = { storageIdentity }
+    const read = () => call('notebooks.navigation.get', base)
+    const write = (view, projectId) => call('notebooks.navigation.save', { ...base, view, projectId })
+    for (const method of ['notebooks.navigation.get', 'notebooks.navigation.save']) {
+      assert.equal((await fetch(`${url}/${method}`, { headers: { cookie: signedSession } })).status, 405)
+    }
+    assert.equal((await read()).body.value, null)
+    const create = async (workspace, goal) => {
+      const evidence = (await call('records.evidence', { workspace, quote: goal, reason: '项目续做测试' })).body.value.evidenceRef
+      const record = { schemaVersion: 2, kind: 'project', key: 'resume.home', scope: 'project',
+        summary: '同名项目', evidenceRefs: [evidence], payload: { goal, status: 'active', next: [] } }
+      const created = await call('items.create', { workspace, record })
+      assert.equal(created.status, 200, JSON.stringify(created.body))
+      const { itemId, revision } = created.body.value
+      const reviewed = await call('records.review', { id: itemId, action: 'adopt', expectedRevision: revision, reason: '测试采纳' })
+      assert.equal(reviewed.status, 200, JSON.stringify(reviewed.body))
+      return { id: itemId, revision: reviewed.body.value.revision, record, workspace }
+    }
+    const first = await create('D:/resume-project-a', '甲项目独立正文')
+    const second = await create('D:/resume-project-b', '乙项目独立正文')
+    assert.equal((await write('project', second.id.slice(0, -1))).body.value.saved, false)
+    assert.equal((await write('project', second.id)).body.value.saved, true)
+    const expected = { view: 'project', projectId: second.id }
+    assert.deepEqual((await read()).body.value, expected)
+    const fresh = createNotebookNavigation(() => engine, profileDirectory)
+    assert.deepEqual(fresh.get(base), expected)
+    const directory = join(sandbox, 'notebook-navigation')
+    const checkpointFile = join(directory, readdirSync(directory)[0])
+    assert.deepEqual(JSON.parse(readFileSync(checkpointFile, 'utf8')), expected)
+    const unlock = lockSnapshot(checkpointFile)
+    try {
+      const conflict = await write('asset')
+      assert.equal(conflict.status, 409)
+      assert.equal(conflict.body.error.code, 'REVISION_CONFLICT')
+      assert.deepEqual(JSON.parse(readFileSync(checkpointFile, 'utf8')), expected)
+    } finally {
+      unlock()
+    }
+
+    const otherProfile = createNotebookNavigation(() => engine, join(sandbox, 'profile-B'))
+    assert.equal(otherProfile.get(base), null)
+    assert.equal(otherProfile.save({ ...base, view: 'asset' }).saved, true)
+    assert.deepEqual(fresh.get(base), expected)
+    assert.deepEqual(otherProfile.get(base), { view: 'asset' })
+    const differentPath = join(sandbox, 'different-store', 'store.json')
+    const differentStore = createNotebookNavigation(() => ({
+      status: () => ({ storage: { path: differentPath } }), getItem: engine.getItem,
+    }), profileDirectory)
+    assert.equal(differentStore.get({ storageIdentity: differentPath }), null)
+    assert.equal(differentStore.save({ storageIdentity: differentPath, view: 'project', projectId: first.id }).saved, true)
+    assert.deepEqual(fresh.get(base), expected)
+    assert.equal((await call('notebooks.navigation.get', { storageIdentity: differentPath })).body.value, null)
+    assert.equal((await call('notebooks.navigation.save', { storageIdentity: differentPath, view: 'asset' })).body.value.saved, false)
+
+    const archive = await call('items.update', { id: second.id, patch: {
+      workspace: second.workspace, expectedRevision: second.revision,
+      record: { ...second.record, payload: { ...second.record.payload, status: 'archived' } },
+    } })
+    assert.equal(archive.status, 200, JSON.stringify(archive.body))
+    const adoptArchive = await call('records.review', { id: second.id, action: 'adopt',
+      expectedRevision: archive.body.value.revision, reason: '合成项目归档' })
+    assert.equal(adoptArchive.status, 200, JSON.stringify(adoptArchive.body))
+    assert.equal((await call('items.get', { id: second.id })).body.value.projectHome, false)
+    assert.deepEqual((await read()).body.value, { view: 'project' })
+    assert.equal((await write('project', first.id)).body.value.saved, true)
+    const invisible = createNotebookNavigation(() => ({
+      status: () => engine.status(), getItem: () => undefined,
+    }), profileDirectory)
+    assert.deepEqual(invisible.get(base), { view: 'project' })
+    assert.deepEqual((await read()).body.value, { view: 'project' })
+    const migrated = { id: 'migrated-project', type: 'note', status: 'active',
+      migration: { category: 'project', kind: 'project', projectId: 'migrated-project-key', profile: 'default',
+        placement: 'project', needsReview: false } }
+    const companion = { ...migrated, id: 'migrated-companion', migration: { ...migrated.migration, detailOf: migrated.id } }
+    const retainedPointer = { ...migrated, id: 'retained-pointer', type: 'memory',
+      migration: { ...migrated.migration, retention: 'long-term' } }
+    const old = createNotebookNavigation(() => ({
+      status: () => engine.status(), getItem: (id) => [migrated, companion, retainedPointer].find((item) => item.id === id),
+    }), profileDirectory)
+    assert.equal(old.save({ ...base, view: 'project', projectId: companion.id }).saved, false)
+    assert.equal(old.save({ ...base, view: 'project', projectId: retainedPointer.id }).saved, false)
+    assert.equal(old.save({ ...base, view: 'project', projectId: migrated.id }).saved, true)
+    assert.deepEqual(old.get(base), { view: 'project', projectId: migrated.id })
   })
 
   console.log(`\n${passed} 项通过`)

@@ -14,6 +14,7 @@ import { join } from 'node:path'
 
 import { createStore } from '../packages/memory-plugin/lib/store.js'
 import { createEngine } from '../packages/memory-plugin/lib/engine.js'
+import { createDigestRanking } from '../packages/memory-plugin/lib/digest-ranking.js'
 import { normalizeSettings } from '../packages/memory-plugin/lib/settings.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-recall-'))
@@ -207,6 +208,33 @@ await test('questions 最多存 4 条，去空白去重', async () => {
   assert.deepEqual(item.questions, ['一', '二', '三', '四'])
   const updated = await engine.updateItem(item.id, { questions: ['改过的问题'] }, 'user')
   assert.deepEqual(updated.questions, ['改过的问题'], 'update 应整体替换 questions')
+})
+
+await test('字段分词可复用，原地修改字段或换一批候选后立即重新计分', () => {
+  const ranking = createDigestRanking()
+  const item = { id: 'row', title: 'alpha', content: 'delta beta', tags: ['beta'], questions: ['alpha'] }
+  const tokens = ranking.corpusTokens(item)
+  assert.deepEqual([...tokens], ['alpha', 'delta', 'beta'])
+  const stats = {
+    n: 2, avgLen: 3, df: new Map([['alpha', 1], ['delta', 1], ['beta', 1]]), lengths: new Map([['row', 3]]),
+  }
+  const score = (word) => ranking.scorer(new Set([word]), stats)(item)
+  const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-12, `${value} vs ${expected}`)
+  near(score('alpha'), 2 / (2 + 1.2))
+  near(score('delta'), 1 / (1 + 1.2))
+  near(score('beta'), 2.5 / (2.5 + 1.2))
+  assert.equal(ranking.corpusTokens(item), tokens)
+  // The combined text stays identical as a word moves from the body into the title.
+  item.title = 'alpha delta'
+  item.content = 'beta'
+  near(score('delta'), 2 / (2 + 1.2))
+  item.tags[0] = 'fresh-tag'
+  item.questions[0] = 'fresh-question'
+  const updated = ranking.corpusTokens(item)
+  assert.ok(updated.has('fresh-tag') && updated.has('fresh-question'))
+  near(score('beta'), 1 / (1 + 1.2))
+  const absent = { ...stats, df: new Map() }
+  assert.equal(ranking.scorer(new Set(['beta']), absent)(item), 0)
 })
 
 console.log(`\n${passed} 项通过，数据目录：${store.dir}`)

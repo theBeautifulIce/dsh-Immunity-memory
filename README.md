@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.26-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.6-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,20 @@
 </p>
 
 > 技术插件 id 仍为 **`dsh-memory-plugin`**，仓库与项目名为 **`dsh-Immunity-memory`**。改名只影响项目品牌，不影响已有安装、配置路径或工具名。
+
+### 0.5.0-rc.6 候选版
+
+增强路由遇到多个匹配的项目时会列出候选名称和编号，选定后再带入项目进展。记忆排序会复用未变更条目的分词结果。增强路由继续试用。[本轮验证](docs/reference/memory-0.5.0-rc.6-review.md)
+
+### 0.5.0-rc.5 候选版
+
+RC5 支持批量审核与逐条重试、宿主原文和产物证据复核，以及重启后继续上次打开的项目。增强路由保持试用。[完整验收结果](docs/reference/memory-0.5.0-rc.5-review.md)
+
+### 0.5.0-rc.3 候选版
+
+记事本统一为项目、技能、资产、踩坑、角色画像、事件观点和参考资料七类。踩坑笔记保留项目归属，在分类中只列一次。旧笔记保留编号、来源和正文，自由格式的踩坑记录支持原文编辑。
+
+先运行 `node scripts/migrate-notebooks.mjs <memory.sqlite3> --reviewed <review.json>` 预览归类。关闭写入进程后，追加 `--apply --backup <全新备份路径>`，脚本会建立并核对备份，再提交迁移。[迁移与验收说明](docs/reference/memory-0.5.0-rc.3-review.md)
 
 > **v0.4.0 新增**：自动记忆触发（用户纠错 / 让记住 / 满意或不满 / 智能体自省）、小时与每日回顾队列、`memory_capture` 工具、记事本代码去重；写什么、写哪一层、TTL 多长仍由智能体判断。详见 [Release v0.4.0](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/tag/v0.4.0)。
 
@@ -54,7 +68,7 @@
 | 问题 | 传统做法 | Immunity 的做法 |
 | --- | --- | --- |
 | 会话结束后忘光 | 手动复制聊天记录 | 11 个 agent 工具自动写入、检索、更新、捕获、固化 |
-| 记忆越堆越乱 | 全部塞进一个列表 | 八层记忆 + 四本记事本 + 类型/层/标签过滤 |
+| 记忆越堆越乱 | 全部塞进一个列表 | 八层记忆 + 七类记事本 + 类型/层/标签过滤 |
 | 检索只靠关键词 | `LIKE` 或单路向量 | FTS5 bm25 + 384 维向量 + 图谱 BFS，三路融合 |
 | 旧记忆污染上下文 | 永久保留 | 保鲜期硬约束、过期归档、冲突检测、固化审计 |
 | 不知道注入了什么 | 黑盒 prompt | 注入预览、逐层 token 统计、用量账本、变更 diff |
@@ -66,7 +80,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | **八层记忆** | L0 灵魂层、L1 思想核心、L2 思想流动、L3 本能行为、L4 学习行为、L5 待办事项、L6 轮转记忆、L7 情境感知；L0/L1/L3 默认不可改写，L2/L4-L7 由智能体按内容选择 |
-| **四本记事本** | 零碎记忆、日常、资产、踩坑；零碎记忆只放一句话能说完的事实（谁 / 在哪 / 叫什么 / 多少），需要交代来龙去脉的放日常；踩坑笔记固定“现象 / 根因 / 解决办法 / 预防”四段，支持 record / search / check |
+| **七类记事本** | 项目、技能、资产、踩坑、角色画像、事件观点和参考资料。踩坑支持记录现象、根因、解决办法和预防措施。 |
 | **索引模式** | L4/L5 等条目可只留一行要点，细节放进记事本并用 `refs` 关联；注入时只给一行加指针「详见：《记事标题》（id）」，细节按需用 `memory_get` 取 |
 | **渐进式加载** | 记事本条目不常驻注入：提示词末尾只挂「每本多少条」的分类目录，标题清单用 `memory_notes` 按本 / 关键词拉，再用 `memory_get(id)` 取正文 |
 | **混合检索** | FTS5 bm25 全文 + 384 维哈希向量余弦 + 关系图谱 BFS；默认权重 0.4 / 0.4 / 0.2，自动归一化，可按设置调整 |
@@ -151,7 +165,7 @@ L0/L1/L3 通过模板配置，切换模板只替换这三层；L2/L4-L7 是全�
 ### 记事本目录（3 类，共 66 条）
 记事本不常驻注入，细节都在本地：先用 memory_notes 按分类或关键词列索引，拿到 id 后用 memory_get(id) 取全文。
 - pitfall 踩坑笔记（42 条）
-- daily 日常记事本（16 条）
+- event 事件观点（16 条）
 - asset 资产记事本（8 条）
 ```
 
@@ -258,7 +272,7 @@ Go 服务二进制在启动时复制到 `<库目录>\service\<platform>-<arch>\`
 左侧栏「记忆」打开整页，包含：
 
 - **记忆**：分层列表、搜索、过滤器、编辑器、批量归档/置顶/升降层；
-- **记事本**：记忆 / 日常 / 资产 / 踩坑四本，支持条目编辑；
+- **记事本**支持在统一的七类目录中查阅和编辑条目。
 - **踩坑**：按四段式记录，支持查重与检索；
 - **变更**：git 风格红绿 diff，支持时间段/实体/层/操作筛选；
 - **用量**：查询 token 与结果 token 账本；

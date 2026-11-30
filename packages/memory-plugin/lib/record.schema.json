@@ -1,0 +1,604 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dsh-immunity-memory:write-record:2",
+  "title": "记忆插件结构化录入 record v2",
+  "description": "适用于新智能体录入路径的 record 子对象。scope 表示期望范围，evidenceRefs 必须由宿主签发并由服务端核验。幂等、授权、证据来源和版本并发校验由工具外层与存储事务完成。",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "kind",
+    "key",
+    "summary",
+    "scope",
+    "evidenceRefs",
+    "payload"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 2,
+      "type": "integer"
+    },
+    "kind": {
+      "enum": [
+        "rule",
+        "preference",
+        "fact",
+        "decision",
+        "todo",
+        "project",
+        "process",
+        "skill",
+        "asset",
+        "persona",
+        "event",
+        "pitfall"
+      ]
+    },
+    "key": {
+      "$ref": "#/$defs/key"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 320,
+      "pattern": "\\S"
+    },
+    "scope": {
+      "enum": [
+        "session",
+        "project",
+        "global"
+      ]
+    },
+    "evidenceRefs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/evidenceRef"
+      },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "rule"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/rule"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "preference"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/preference"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "fact"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/fact"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "decision"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/decision"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "todo"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/todo"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "project"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/project"
+          },
+          "scope": {
+            "const": "project"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "process"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/process"
+          },
+          "scope": {
+            "const": "project"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "skill"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/skill"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "asset"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/asset"
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "persona" } }, "required": ["kind"] },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/persona" } } }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "event" } }, "required": ["kind"] },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/event" } } }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "pitfall" } }, "required": ["kind"] },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/pitfall" } } }
+    }
+  ],
+  "$defs": {
+    "key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "not": {
+        "pattern": "\\s"
+      }
+    },
+    "shortText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 800,
+      "pattern": "\\S"
+    },
+    "stepText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1200,
+      "pattern": "\\S"
+    },
+    "stringList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/shortText"
+      },
+      "minItems": 0,
+      "maxItems": 32
+    },
+    "nonemptyList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/shortText"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "orderedSteps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/stepText"
+      },
+      "minItems": 1,
+      "maxItems": 48
+    },
+    "keyList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/key"
+      },
+      "minItems": 0,
+      "maxItems": 32,
+      "uniqueItems": true
+    },
+    "evidenceRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "not": {
+        "pattern": "\\s"
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": [
+        "when",
+        "action",
+        "verify"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/shortText"
+        },
+        "action": {
+          "$ref": "#/$defs/shortText"
+        },
+        "verify": {
+          "$ref": "#/$defs/shortText"
+        },
+        "exceptions": {
+          "$ref": "#/$defs/stringList"
+        }
+      }
+    },
+    "preference": {
+      "type": "object",
+      "required": [
+        "when",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/shortText"
+        },
+        "value": {
+          "$ref": "#/$defs/shortText"
+        },
+        "exceptions": {
+          "$ref": "#/$defs/stringList"
+        }
+      }
+    },
+    "fact": {
+      "type": "object",
+      "required": [
+        "subject",
+        "attribute",
+        "value"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/shortText"
+        },
+        "attribute": {
+          "$ref": "#/$defs/shortText"
+        },
+        "value": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/shortText"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "required": [
+        "context",
+        "choice",
+        "rationale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/shortText"
+        },
+        "choice": {
+          "$ref": "#/$defs/shortText"
+        },
+        "rationale": {
+          "$ref": "#/$defs/shortText"
+        },
+        "revisitWhen": {
+          "$ref": "#/$defs/shortText"
+        }
+      }
+    },
+    "todo": {
+      "type": "object",
+      "required": [
+        "action",
+        "doneWhen"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/shortText"
+        },
+        "doneWhen": {
+          "$ref": "#/$defs/shortText"
+        },
+        "dependsOn": {
+          "$ref": "#/$defs/keyList"
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "goal",
+        "status",
+        "next"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "goal": {
+          "$ref": "#/$defs/shortText"
+        },
+        "status": {
+          "enum": [
+            "planned",
+            "active",
+            "blocked",
+            "done",
+            "archived"
+          ]
+        },
+        "next": {
+          "$ref": "#/$defs/stringList"
+        },
+        "doneWhen": {
+          "$ref": "#/$defs/shortText"
+        },
+        "blockers": {
+          "$ref": "#/$defs/stringList"
+        }
+      }
+    },
+    "process": {
+      "type": "object",
+      "required": [
+        "parentKey",
+        "result",
+        "next"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "parentKey": {
+          "$ref": "#/$defs/key"
+        },
+        "result": {
+          "$ref": "#/$defs/shortText"
+        },
+        "next": {
+          "$ref": "#/$defs/stringList"
+        },
+        "artifactKeys": {
+          "$ref": "#/$defs/keyList"
+        }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "required": [
+        "triggers",
+        "excludes",
+        "prerequisites",
+        "steps",
+        "checks",
+        "assetKeys"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "triggers": {
+          "$ref": "#/$defs/nonemptyList"
+        },
+        "excludes": {
+          "$ref": "#/$defs/stringList"
+        },
+        "prerequisites": {
+          "$ref": "#/$defs/stringList"
+        },
+        "steps": {
+          "$ref": "#/$defs/orderedSteps"
+        },
+        "checks": {
+          "$ref": "#/$defs/nonemptyList"
+        },
+        "assetKeys": {
+          "$ref": "#/$defs/keyList"
+        }
+      }
+    },
+    "persona": {
+      "type": "object",
+      "required": ["name", "observations"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/shortText" },
+        "observations": { "$ref": "#/$defs/nonemptyList" },
+        "context": { "$ref": "#/$defs/shortText" }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["event", "observation"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "$ref": "#/$defs/shortText" },
+        "observation": { "$ref": "#/$defs/shortText" },
+        "opinion": { "$ref": "#/$defs/shortText" },
+        "opinionBy": { "$ref": "#/$defs/shortText" },
+        "occurredAt": { "$ref": "#/$defs/shortText" }
+      }
+    },
+    "pitfall": {
+      "type": "object",
+      "required": ["problem", "solution"],
+      "additionalProperties": false,
+      "properties": {
+        "problem": { "$ref": "#/$defs/stepText" },
+        "cause": { "$ref": "#/$defs/stepText" },
+        "solution": { "$ref": "#/$defs/stepText" },
+        "prevention": { "$ref": "#/$defs/stepText" }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "required": [
+        "locatorKind",
+        "locator",
+        "usage",
+        "inputs",
+        "check"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "locatorKind": {
+          "enum": [
+            "repo_path",
+            "local_path",
+            "url",
+            "host_tool",
+            "command"
+          ]
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "\\S"
+        },
+        "usage": {
+          "$ref": "#/$defs/shortText"
+        },
+        "inputs": {
+          "$ref": "#/$defs/stringList"
+        },
+        "check": {
+          "$ref": "#/$defs/shortText"
+        },
+        "versionHint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "\\S"
+        }
+      }
+    }
+  }
+}

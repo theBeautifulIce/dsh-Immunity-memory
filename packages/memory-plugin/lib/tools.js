@@ -6,11 +6,62 @@
  */
 import { TOOL_NAMES } from './engine.js'
 import { CAPTURE_TRIGGERS, captureLabel } from './capture.js'
-import { LAYERS, NOTEBOOKS, NOTEBOOK_IDS } from './settings.js'
+import { LAYERS, STORED_NOTEBOOK_IDS } from './settings.js'
 import { message } from './store.js'
+import { RECORD_SCHEMA, recordError, recordErrorResult } from './records.js'
+import { hostScope } from './read-scope.js'
 
 const LAYER_ENUM = LAYERS.map((layer) => layer.id)
 const WRITABLE_LAYER_ENUM = LAYERS.filter((layer) => layer.immutable !== true).map((layer) => layer.id)
+const RECORD_INPUT = {
+  type: 'object',
+  description: 'Structured record with fields specific to the record kind. Use evidence references provided by the host.',
+  required: RECORD_SCHEMA.required,
+  properties: {
+    schemaVersion: { type: 'number', enum: [2] },
+    kind: RECORD_SCHEMA.properties.kind,
+    key: { type: 'string' },
+    summary: { type: 'string' },
+    scope: RECORD_SCHEMA.properties.scope,
+    evidenceRefs: { type: 'array', items: { type: 'string' } },
+    payload: {
+      type: 'object',
+      description: 'rule: when/action/verify. preference: when/value. fact: subject/attribute/value. decision: context/choice/rationale. todo: action/doneWhen. project: goal/status/next. process: parentKey/result/next. skill: triggers/excludes/prerequisites/steps/checks/assetKeys. asset: locatorKind/locator/usage/inputs/check. persona: name/observations (array of source-linked observations)/optional context. event: event/observation/optional opinion and opinionBy (who expressed it)/optional occurredAt. pitfall: problem/solution/optional cause and prevention.',
+      additionalProperties: true,
+    },
+  },
+  additionalProperties: false,
+}
+const MUTATION_ID = { type: 'string', description: 'When the host has no stable call ID, reuse the same key to retry the same request.' }
+const recordReceiptProperties = {
+  outcome: { type: 'string' }, state: { type: 'string' },
+  itemId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+  revision: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+  mutationId: { type: 'string' },
+  errors: { type: 'array', items: { type: 'object', additionalProperties: true } },
+}
+
+function renderRecordReceipt(value) {
+  if (value.errors?.length) return text(value.errors.map((error) => `${error.code} ${error.path} ${error.message}`).join('\n'))
+  return text(`${value.outcome} · ${value.itemId} · 修订 ${value.revision}`)
+}
+
+function mutationContext(engine, exec) {
+  const scope = hostScope(exec, engine.getSettings())
+  if (scope.role === 'subagent' || scope.role === 'managed' || exec?.writeAuthorized === false || exec?.authorized === false
+    || (engine.getSettings().enhancement?.mode === 'scoped' && scope.writeAuthorized !== true)) {
+    throw recordError('WRITE_FORBIDDEN', '', '当前宿主上下文只有只读记忆权限')
+  }
+  return scope
+}
+
+async function recordReceipt(operation) {
+  try {
+    return await operation()
+  } catch (error) {
+    return recordErrorResult(error)
+  }
+}
 
 const itemSchema = {
   type: 'object',
@@ -20,7 +71,7 @@ const itemSchema = {
     layer: { type: 'string', enum: LAYER_ENUM },
     layerName: { type: 'string' },
     // 输出 schema 只接受单值 type（JsonSchemaNode），可空字段用 oneOf 表达。
-    notebook: { oneOf: [{ type: 'string', enum: NOTEBOOK_IDS }, { type: 'null' }] },
+    notebook: { oneOf: [{ type: 'string', enum: STORED_NOTEBOOK_IDS }, { type: 'null' }] },
     title: { type: 'string' },
     content: { type: 'string' },
     tags: { type: 'array', items: { type: 'string' } },
@@ -36,6 +87,13 @@ const itemSchema = {
     updatedAt: { type: 'string' },
     accessCount: { type: 'number' },
     score: { type: 'number' },
+    record: { type: 'object', additionalProperties: true },
+    migration: { type: 'object', additionalProperties: true },
+    pitfall: { type: 'object', additionalProperties: true },
+    pitfallStructured: { type: 'boolean' },
+    historical: { type: 'object', additionalProperties: true },
+    evidence: { type: 'object', additionalProperties: true },
+    asset: { type: 'object', additionalProperties: true },
   },
   required: ['id', 'title', 'layer'],
 }
@@ -48,10 +106,12 @@ const writeOutput = {
       duplicateOf: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       saved: { type: 'boolean' },
       droppedRefs: { type: 'array', items: { type: 'string' } },
+      ...recordReceiptProperties,
     },
     required: ['saved'],
   },
   render(args, value) {
+    if (value?.outcome) return renderRecordReceipt(value)
     const item = value?.item
     if (item === undefined) return text(`没有保存任何内容：${String(args?.content ?? '').slice(0, 80)}`)
     const tags = item.tags.length > 0 ? `，标签 ${item.tags.join('/')}` : ''
@@ -59,7 +119,7 @@ const writeOutput = {
     return text(`已保存到 ${item.layer}（${item.layerName}）：${item.title}（重要度 ${item.importance}${tags}）`
       + (value?.duplicateOf ? `\n注意：与已有记忆 ${value.duplicateOf} 高度相似，可能重复。` : '')
       + (dropped.length > 0
-        ? `\n注意：${dropped.length} 个引用没有对上（${dropped.join('、')}），请用 memory_search 或 memory_notes 按标题找回真实 id 再补。`
+        ? `\n注意：${dropped.length} 个引用没有对上（${dropped.join('、')}）。请核对当前可访问条目的完整 ID 后再补。`
         : '')
       + `\nid: ${item.id}`)
   },
@@ -109,14 +169,16 @@ const notesOutput = {
       .join('，')
     const lines = items.map((item, index) => {
       const mark = item.referenced === true ? '★ ' : ''
-      return `${index + 1}. ${mark}${item.title}\n   ${clip(item.summary, 120)}\n   id: ${item.id} · ${item.notebookName ?? item.notebook}`
+      const version = item.revision == null ? '' : ` · r${item.revision} · ${item.hash}`
+      const triggers = item.triggers?.length ? `\n   适用：${item.triggers.join('、')}；排除：${item.excludes.join('、') || '—'}` : ''
+      return `${index + 1}. ${mark}${item.title}\n   ${clip(item.summary, 120)}\n   id: ${item.id} · ${item.kind ?? item.notebookName ?? item.notebook}${version}${triggers}`
     })
     return text([
       `记事本共 ${value?.totalNotes ?? 0} 条；分类：${groups === '' ? '（无）' : groups}`,
       `命中 ${value?.total ?? items.length} 条，显示前 ${items.length} 条：`,
       ...lines,
       '',
-      '★ 是被索引条目引用的细节。要正文就用 memory_get(id) 取全文。',
+      '★ 是被索引条目引用的细节。此清单提供条目 ID，供可用的全文读取能力使用。',
     ].join('\n'))
   },
 }
@@ -136,10 +198,16 @@ const getOutput = {
       `标签：${item.tags.length > 0 ? item.tags.join('、') : '（无）'}`,
       Array.isArray(item.questions) && item.questions.length > 0 ? `能回答：${item.questions.join(' / ')}` : '',
       item.key !== null && item.key !== undefined ? `实体键：${item.key}` : '',
-      item.source?.quote ? `来源原话：${clip(item.source.quote, 300)}` : '',
+      item.source?.quote ? `${item.record ? '历史存证摘录' : '来源原话'}：${clip(item.source.quote, 300)}` : '',
       item.supersededBy ? `已被 ${item.supersededBy} 取代` : '',
       `创建：${item.createdAt}  更新：${item.updatedAt}  访问：${item.accessCount} 次`,
       item.expiresAt !== null ? `到期：${item.expiresAt}` : '',
+      item.record ? `版本：r${item.record.revision} · ${item.record.hash}` : '',
+      item.record?.authority === 'observation' ? '记录性质：有来源的描述与观点。' : '',
+      item.record?.parentItemId ? `父项目：${item.record.parentItemId}` : '',
+      item.evidence ? `证据：${JSON.stringify(item.evidence)}` : '',
+      item.asset ? `资产核验：${JSON.stringify(item.asset)}` : '',
+      item.historical ? `历史修订：${JSON.stringify(item.historical)}` : '',
       '',
       item.content,
     ].filter((line) => line !== '').join('\n'))
@@ -152,16 +220,17 @@ const updateOutput = {
     properties: {
       item: itemSchema,
       droppedRefs: { type: 'array', items: { type: 'string' } },
+      ...recordReceiptProperties,
     },
-    required: ['item'],
   },
   render(args, value) {
+    if (value?.outcome) return renderRecordReceipt(value)
     const item = value?.item
     if (item === undefined) return text(`没有更新任何内容（${String(args?.id ?? '')}）`)
     const dropped = Array.isArray(value?.droppedRefs) ? value.droppedRefs : []
     return text(`已更新 ${item.id}：${item.title}（重要度 ${item.importance}，状态 ${item.status}）`
       + (dropped.length > 0
-        ? `\n注意：${dropped.length} 个引用没有对上（${dropped.join('、')}），请用 memory_search 或 memory_notes 按标题找回真实 id 再补。`
+        ? `\n注意：${dropped.length} 个引用没有对上（${dropped.join('、')}）。请核对当前可访问条目的完整 ID 后再补。`
         : ''))
   },
 }
@@ -281,11 +350,11 @@ const pitfallOutput = {
   },
   render(args, value) {
     const action = String(args?.action ?? 'search')
-    if (action === 'record') {
+    if (action === 'record' || action === 'update') {
       const item = value?.item
       return text(item === undefined || item === null
         ? '踩坑笔记未保存。'
-        : `已记录踩坑「${item.title}」到 ${item.layer}（${item.layerName}），id: ${item.id}。`)
+        : `已${action === 'record' ? '记录' : '更新'}踩坑「${item.title}」，id: ${item.id}。`)
     }
     if (action === 'check') {
       const items = value?.items ?? []
@@ -373,12 +442,18 @@ const captureOutput = {
       skipped: { type: 'number' },
       errors: { type: 'number' },
       pending: { type: 'number' },
+      outcome: { type: 'string' },
+      mutationId: MUTATION_ID,
+      results: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      errorDetails: recordReceiptProperties.errors,
     },
     required: ['saved', 'trigger', 'created', 'skipped', 'errors', 'pending'],
   },
   render(args, value) {
     const trigger = captureLabel(value?.trigger, 'zh')
-    return text(`自动记忆（${trigger}）：新建 ${value?.created ?? 0} 条，跳过 ${value?.skipped ?? 0} 条，失败 ${value?.errors ?? 0} 条；待处理信号 ${value?.pending ?? 0} 条。`)
+    const failure = value?.errorDetails?.map((entry) => `${entry.path} ${entry.code} ${entry.message ?? entry.error ?? ''}`).join('\n')
+    return text(`自动记忆（${trigger}）：新建 ${value?.created ?? 0} 条，跳过 ${value?.skipped ?? 0} 条，失败 ${value?.errors ?? 0} 条；待处理信号 ${value?.pending ?? 0} 条。`
+      + (failure ? `\n${failure}` : ''))
   },
 }
 
@@ -410,6 +485,9 @@ export function registerTools(ctx, engine, log) {
     parameters: {
       type: 'object',
       properties: {
+        record: RECORD_INPUT,
+        mutationId: MUTATION_ID,
+        rationale: { type: 'string' },
         content: { type: 'string', description: 'The fact or note to keep, in the user\'s language.' },
         title: { type: 'string', description: 'Short title. Generated from content when omitted.' },
         layer: {
@@ -418,7 +496,7 @@ export function registerTools(ctx, engine, log) {
           description: 'Choose the layer yourself by meaning: L2 evolving thoughts, L4 project learnings, L5 todos/in-progress work, L6 short-lived facts, L7 current context. Required; immutable L0/L1/L3 are not writable.',
         },
         type: { type: 'string', enum: ['memory', 'note'], description: 'memory = long-term memory, note = notebook entry.' },
-        notebook: { type: 'string', enum: NOTEBOOKS.map((notebook) => notebook.id), description: 'Notebook id, only for type=note.' },
+        notebook: { type: 'string', enum: STORED_NOTEBOOK_IDS, description: 'Notebook id, only for type=note. Prefer current categories. The older memory and daily values are accepted for legacy writes. Use a structured record for a person profile or event perspective.' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Short tags for retrieval.' },
         questions: {
           type: 'array',
@@ -440,7 +518,7 @@ export function registerTools(ctx, engine, log) {
         },
         workspace: {
           type: 'string',
-          description: 'Project space. Defaults to the current working directory; pass an empty string to store a global memory visible in every project.',
+          description: 'Legacy field, accepted when it agrees with the host workspace.',
         },
         supersedes: {
           type: 'array',
@@ -457,14 +535,18 @@ export function registerTools(ctx, engine, log) {
           description: 'Render this memory as a one-line pointer at injection time: the body stays short and the details live in the linked notebook entries (refs).',
         },
       },
-      required: ['content', 'layer'],
     },
     output: writeOutput,
     async execute(args, exec) {
+      const context = mutationContext(engine, exec)
+      if (Object.hasOwn(args ?? {}, 'record') || engine.getSettings().enhancement?.mode === 'scoped') {
+        const receipt = await recordReceipt(() => engine.createItem(args ?? {}, 'agent', { context }))
+        return { ...receipt, saved: receipt.state === 'active' || receipt.state === 'candidate' }
+      }
       // 引用先解析一遍：手抄少一个字符的 id 纠正成真 id，认不出来的当众报出来，
       // 不再让引擎静默吞掉。
       const resolution = Array.isArray(args?.refs)
-        ? await engine.resolveRefs(args.refs)
+        ? await engine.resolveRefs(args.refs, context)
         : { refs: [], dropped: [] }
       const item = await engine.createItem({
         ...args,
@@ -472,7 +554,7 @@ export function registerTools(ctx, engine, log) {
         workspace: args.workspace === undefined ? workspaceOf(exec) : args.workspace,
         sessionId: sessionIdOf(exec),
         turn: typeof exec?.turn === 'number' ? exec.turn : undefined,
-      }, 'agent')
+      }, 'agent', { context })
       return {
         saved: true,
         item: toToolItem(item),
@@ -491,11 +573,12 @@ export function registerTools(ctx, engine, log) {
         query: { type: 'string', description: 'Keywords, in the user\'s language.' },
         limit: { type: 'number', description: 'How many results to return (1-50).' },
         layer: { type: 'string', enum: LAYER_ENUM, description: 'Restrict to one layer.' },
+        notebook: { type: 'string', enum: STORED_NOTEBOOK_IDS, description: 'Restrict to a notebook category. The older memory and daily values select entries with that historical category.' },
         type: { type: 'string', enum: ['memory', 'note'], description: 'Restrict to memories or notebook entries.' },
         status: { type: 'string', enum: ['active', 'archived', 'conflicted', 'all'], description: 'Default active.' },
         workspace: {
           type: 'string',
-          description: 'Project space filter. Defaults to the current working directory; pass "*" to search every project.',
+          description: 'Legacy filter accepted for compatibility. Authorization comes from the current host context.',
         },
       },
       required: ['query'],
@@ -504,7 +587,8 @@ export function registerTools(ctx, engine, log) {
     async execute(args, exec) {
       const result = await engine.searchItems({
         ...(args ?? {}),
-        workspace: args?.workspace === undefined ? workspaceOf(exec) : args.workspace,
+        workspace: undefined,
+        scope: hostScope(exec, engine.getSettings()),
         actor: 'agent',
       })
       return { ...result, items: result.items.map(toToolItem) }
@@ -516,14 +600,21 @@ export function registerTools(ctx, engine, log) {
     description: 'Read one memory or notebook entry in full by id.',
     parameters: {
       type: 'object',
-      properties: { id: { type: 'string', description: 'Item id returned by memory_search or memory_write.' } },
+      properties: {
+        id: { type: 'string', description: 'Exact item ID from a notebook listing, a search result or a write receipt.' },
+        revision: { type: 'number', description: 'Revision of the selected structured record.' },
+        hash: { type: 'string', description: 'Version hash of the selected structured record.' },
+        historyRevision: { type: 'number', description: 'Open a historical revision for evidence review.' },
+        inputs: { type: 'object', additionalProperties: true, description: 'Named inputs available for asset readiness. Values are not returned or saved.' },
+      },
       required: ['id'],
     },
     output: getOutput,
     async execute(args, exec) {
-      const item = engine.getItem(String(args?.id ?? ''), workspaceOf(exec))
+      const item = await engine.getItemWithEvidence(String(args?.id ?? ''), hostScope(exec, engine.getSettings()),
+        { revision: args?.revision, hash: args?.hash, historyRevision: args?.historyRevision, inputs: args?.inputs })
       if (item === undefined) {
-        throw new Error(`找不到条目 ${String(args?.id ?? '')}：请整段复制 id；如果 id 是从笔记正文里抄的，请用 memory_search 或 memory_notes 按标题找回真实 id`)
+        throw new Error(`找不到条目 ${String(args?.id ?? '')}：请从当前可访问的条目中确认并完整复制 ID`)
       }
       return { item: toToolItem(item) }
     },
@@ -531,18 +622,21 @@ export function registerTools(ctx, engine, log) {
 
   register({
     name: 'memory_notes',
-    description: 'List notebook entries (index only, not full bodies) so you can pick which id to open. The prompt only carries a per-notebook count, so call this first when you need a notebook detail, then use memory_get(id) for the full text. This is the first step of progressive loading.',
+    description: 'List accessible notebook entries by category or keyword when a relevant detail is needed. This index provides entry IDs for any available reader of full notebook entries.',
     parameters: {
       type: 'object',
       properties: {
-        notebook: { type: 'string', enum: NOTEBOOKS.map((notebook) => notebook.id), description: 'Restrict to one notebook. Omit to list every notebook.' },
+        notebook: { type: 'string', enum: STORED_NOTEBOOK_IDS, description: 'Restrict to one notebook. The older memory and daily values select entries with that historical category. Omit to list every notebook.' },
+        kind: RECORD_SCHEMA.properties.kind,
+        projectId: { type: 'string', description: 'Filter by an already authorized project id.' },
+        parentId: { type: 'string', description: 'List process notes under this project homepage id.' },
         keyword: { type: 'string', description: 'Filter by title, body or tag, in the user\'s language.' },
         limit: { type: 'number', description: 'How many entries to return (1-200, default 20).' },
         offset: { type: 'number', description: 'Skip this many entries, for paging.' },
         sort: { type: 'string', enum: ['updated', 'created', 'importance', 'title'], description: 'Sort order, default updated.' },
         workspace: {
           type: 'string',
-          description: 'Project space filter. Defaults to the current working directory; pass "*" to list every project.',
+          description: 'Legacy filter accepted for compatibility. Authorization comes from the current host context.',
         },
       },
     },
@@ -550,10 +644,36 @@ export function registerTools(ctx, engine, log) {
     async execute(args, exec) {
       const result = engine.notesIndex({
         ...(args ?? {}),
-        workspace: args?.workspace === undefined ? workspaceOf(exec) : args.workspace,
+        workspace: undefined,
+        scope: hostScope(exec, engine.getSettings()),
         actor: 'agent',
       })
       return result
+    },
+  })
+
+  register({
+    name: 'memory_context',
+    description: 'Read the current project state, applicable rules, skill versions and assets, and evidence gaps. Uses only the calling host context and has no write or execution side effects.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'The task to match against rules and skills.' },
+        skillKey: { type: 'string', description: 'Explicitly select a skill key in the current scope.' },
+        projectItemId: { type: 'string', description: 'Select a visible project homepage by ID. When multiple projects match, projectChoices lists matching IDs.' },
+        assetInputs: { type: 'object', additionalProperties: true,
+          description: 'Map each required asset key to the available named inputs. Values are not returned or saved.' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) { return text(JSON.stringify(value)) },
+    },
+    async execute(args, exec) {
+      return engine.memoryContextWithEvidence(() => hostScope(exec, engine.getSettings()),
+        { query: args?.query, skillKey: args?.skillKey, projectItemId: args?.projectItemId,
+          assetInputs: args?.assetInputs, verifiedPrerequisites: exec?.verifiedPrerequisites })
     },
   })
 
@@ -564,6 +684,10 @@ export function registerTools(ctx, engine, log) {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Item id.' },
+        record: RECORD_INPUT,
+        expectedRevision: { type: 'number' },
+        mutationId: MUTATION_ID,
+        rationale: { type: 'string' },
         title: { type: 'string' },
         content: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
@@ -596,19 +720,23 @@ export function registerTools(ctx, engine, log) {
     async execute(args, exec) {
       const { id, ...patch } = args ?? {}
       const rawId = String(id ?? '')
+      const context = mutationContext(engine, exec)
+      if (Object.hasOwn(patch, 'record') || engine.getSettings().enhancement?.mode === 'scoped') {
+        return recordReceipt(() => engine.updateItem(rawId, patch, 'agent', { context }))
+      }
       const found = engine.getItem(rawId, workspaceOf(exec))
       if (found === undefined) {
-        throw new Error(`找不到条目 ${rawId}：请整段复制 id；如果 id 是从笔记正文里抄的，请用 memory_search 或 memory_notes 按标题找回真实 id`)
+        throw new Error(`找不到条目 ${rawId}：请从当前可访问的条目中确认并完整复制 ID`)
       }
       const itemId = found.id
       let droppedRefs = []
       if (Array.isArray(patch.refs)) {
-        const resolution = await engine.resolveRefs(patch.refs)
+        const resolution = await engine.resolveRefs(patch.refs, context)
         patch.refs = resolution.refs
         droppedRefs = resolution.dropped
       }
       if (typeof exec?.turn === 'number') patch.turn = exec.turn
-      const item = await engine.updateItem(itemId, patch, 'agent')
+      const item = await engine.updateItem(itemId, patch, 'agent', { context })
       return { item: toToolItem(item), droppedRefs }
     },
   })
@@ -625,17 +753,18 @@ export function registerTools(ctx, engine, log) {
     },
     output: deleteOutput,
     async execute(args, exec) {
+      const context = mutationContext(engine, exec)
       const ids = Array.isArray(args?.ids) ? args.ids : []
       const scope = workspaceOf(exec)
       const resolved = []
       for (const id of ids) {
         const found = engine.getItem(String(id), scope)
         if (found === undefined) {
-          throw new Error(`找不到条目 ${String(id)}：请整段复制 id；如果 id 是从笔记正文里抄的，请用 memory_search 或 memory_notes 按标题找回真实 id`)
+          throw new Error(`找不到条目 ${String(id)}：请从当前可访问的条目中确认并完整复制 ID`)
         }
         resolved.push(found.id)
       }
-      return await engine.deleteItems(resolved, 'agent')
+      return await engine.deleteItems(resolved, 'agent', { context })
     },
   })
 
@@ -651,8 +780,8 @@ export function registerTools(ctx, engine, log) {
       },
     },
     output: usageOutput,
-    async execute(args) {
-      return engine.usageStats(args ?? {})
+    async execute(args, exec) {
+      return engine.usageStats({ ...(args ?? {}), scope: hostScope(exec, engine.getSettings()) })
     },
   })
 
@@ -670,15 +799,17 @@ export function registerTools(ctx, engine, log) {
       required: ['action'],
     },
     output: consolidateOutput,
-    async execute(args) {
+    async execute(args, exec) {
       const action = String(args?.action ?? 'list')
       if (action === 'list') {
-        return { candidates: engine.consolidationCandidates({ limit: args?.limit }) }
+        return { candidates: engine.consolidationCandidates({ limit: args?.limit, scope: hostScope(exec, engine.getSettings()) }) }
       }
       if (action !== 'approve' && action !== 'reject') throw new Error('action 只能是 list、approve 或 reject')
       const id = String(args?.id ?? '')
       if (id === '') throw new Error('approve/reject 必须提供 id')
+      const context = mutationContext(engine, exec)
       return await engine.applyConsolidation(id, action, {
+        context,
         targetLayer: args?.targetLayer,
         note: args?.note,
       }, 'agent')
@@ -687,12 +818,15 @@ export function registerTools(ctx, engine, log) {
 
   register({
     name: 'memory_pitfall',
-    description: 'Record, search or check historical pitfalls (mistakes, root causes and reusable fixes) so the same problem is not solved twice. Use action=check before debugging a familiar error, action=record after solving a new one.',
+    description: 'Record, update, search or check pitfall notes with symptoms, root causes and reusable fixes. Use action=check before debugging a familiar error and action=record after solving a new one. Use memory_update for a structured pitfall record.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['record', 'search', 'check'], description: 'record a new pitfall; search/list pitfalls; check whether a task or error has a known pitfall.' },
-        query: { type: 'string', description: 'Task, error message or keywords. Required for search/check.' },
+        action: { type: 'string', enum: ['record', 'update', 'search', 'check'], description: 'Create, edit, search, or check for applicable pitfall notes.' },
+        id: { type: 'string', description: 'Existing pitfall note ID for update.' },
+        expectedVersion: { type: 'number', description: 'Version returned by the original pitfall note.' },
+        query: { type: 'string', description: 'Task, error message or keywords. Required for check.' },
+        projectId: { type: 'string', description: 'Filter search or check to one authorized project.' },
         problem: { type: 'string', description: 'What happened / the symptom. Required for record.' },
         cause: { type: 'string', description: 'Root cause, if known.' },
         solution: { type: 'string', description: 'The fix or workaround. Required for record.' },
@@ -705,20 +839,28 @@ export function registerTools(ctx, engine, log) {
       required: ['action'],
     },
     output: pitfallOutput,
-    async execute(args) {
+    async execute(args, exec) {
       const action = String(args?.action ?? 'search')
       if (action === 'record') {
-        return { action, ...(await engine.recordPitfall(args ?? {}, 'agent')) }
+        const context = mutationContext(engine, exec)
+        const result = await engine.recordPitfall(args ?? {}, 'agent', { context })
+        return { action, ...result, item: toToolItem(result.item) }
+      }
+      if (action === 'update') {
+        const context = mutationContext(engine, exec)
+        const { id, ...patch } = args ?? {}
+        const result = await engine.updatePitfall(String(id ?? ''), patch, 'agent', { context })
+        return { action, ...result, item: toToolItem(result.item) }
       }
       if (action === 'search') {
-        const result = await engine.searchPitfalls({ ...(args ?? {}), actor: 'agent' })
+        const result = await engine.searchPitfalls({ ...(args ?? {}), actor: 'agent', scope: hostScope(exec, engine.getSettings()) })
         return { action, ...result, items: result.items.map(toToolItem) }
       }
       if (action === 'check') {
-        const result = await engine.checkPitfalls(args ?? {})
+        const result = await engine.checkPitfalls({ ...(args ?? {}), scope: hostScope(exec, engine.getSettings()) })
         return { action, ...result, items: result.items.map(toToolItem) }
       }
-      throw new Error('action 只能是 record、search 或 check')
+      throw new Error('action 只能是 record、update、search 或 check')
     },
   })
 
@@ -746,29 +888,33 @@ export function registerTools(ctx, engine, log) {
       const id = String(args?.id ?? '')
       if (id === '') throw new Error('需要 id：先用 memory_search 找到条目')
       if (action === 'list') {
-        const self = engine.getItem(id, workspaceOf(exec))
-        const canonical = self?.id ?? id
-        const raw = await engine.itemLinks(canonical, { limit: Number(args?.limit) || 10 })
-        const links = raw.map((link) => {
-          const other = engine.getItem(String(link.id ?? ''), workspaceOf(exec))
-          return {
+        const scope = hostScope(exec, engine.getSettings())
+        const self = engine.getItem(id, scope)
+        if (self === undefined) throw new Error(`找不到条目 ${id}`)
+        const canonical = self.id
+        const raw = await engine.itemLinks(canonical, { limit: Number(args?.limit) || 10, scope })
+        const links = raw.flatMap((link) => {
+          const other = engine.getItem(String(link.id ?? ''), scope)
+          if (other === undefined) return []
+          return [{
             id: String(link.id ?? ''),
             edgeType: String(link.edgeType ?? 'manual'),
             weight: Number(link.weight ?? 1),
             title: other?.title ?? '',
             layer: other?.layer ?? null,
-          }
+          }]
         })
         return { action, id: canonical, count: links.length, links }
       }
       const targetId = String(args?.targetId ?? '')
       if (targetId === '') throw new Error('需要 targetId：要连到哪一条')
+      const context = mutationContext(engine, exec)
       if (action === 'link') {
-        const link = await engine.linkItems({ sourceId: id, targetId, weight: args?.weight }, 'agent')
+        const link = await engine.linkItems({ sourceId: id, targetId, weight: args?.weight }, 'agent', { context })
         return { action, id, targetId, link: { id: String(link?.id ?? targetId), weight: Number(link?.weight ?? 1) } }
       }
       if (action === 'unlink') {
-        const result = await engine.unlinkItems({ sourceId: id, targetId }, 'agent')
+        const result = await engine.unlinkItems({ sourceId: id, targetId }, 'agent', { context })
         return { action, id, targetId, removed: Number(result?.removed ?? 0) }
       }
       throw new Error('action 只能是 list、link 或 unlink')
@@ -793,17 +939,29 @@ export function registerTools(ctx, engine, log) {
       },
     },
     output: diffOutput,
-    async execute(args) {
-      return engine.diff(args ?? {})
+    async execute(args, exec) {
+      return engine.diff({ ...(args ?? {}), scope: hostScope(exec, engine.getSettings()) })
     },
   })
 
   register({
     name: 'memory_capture',
-    description: 'Capture facts and notebook entries detected by the automatic-memory triggers. Call it when the user corrects you, asks you to remember, shows clear satisfaction or dissatisfaction, or when you notice your own mistake; hourly/daily review prompts use it too. You must choose each fact layer and TTL yourself. Notebook entries are deduplicated by code within the same notebook. Pass outcome "nothing" after reviewing a signal if nothing is worth keeping.',
+    description: 'Capture useful facts and notebook entries. Use structured persona or event records when you independently notice a person, event or attributed perspective worth recalling. Keep opinions in the opinion field and cite the source. The same tool also handles correction, feedback, explicit memory requests, and review prompts. Pass outcome "nothing" after reviewing a signal if nothing is worth keeping.',
     parameters: {
       type: 'object',
       properties: {
+        mutationId: MUTATION_ID,
+        records: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['entryKey', 'record'],
+            properties: {
+              entryKey: { type: 'string' }, record: RECORD_INPUT, layer: { type: 'string', enum: WRITABLE_LAYER_ENUM },
+              ttlDays: { type: 'number' }, quote: { type: 'string' }, rationale: { type: 'string' },
+            },
+          },
+        },
         trigger: { type: 'string', enum: CAPTURE_TRIGGERS, description: 'What triggered this capture.' },
         pendingId: { type: 'string', description: 'Pending signal id shown in the prompt; it is cleared after a successful capture.' },
         outcome: { type: 'string', enum: ['captured', 'nothing'], description: 'Use "nothing" after reviewing a signal when nothing should be saved.' },
@@ -823,7 +981,8 @@ export function registerTools(ctx, engine, log) {
               questions: { type: 'array', items: { type: 'string' }, description: 'Up to 4 questions this fact can answer, in the user phrasing.' },
               key: { type: 'string' },
               workspace: { type: 'string' },
-              reason: { type: 'string', description: 'Why this fact/layer/TTL was chosen; kept as the source quote.' },
+              reason: { type: 'string', description: 'Why this fact/layer/TTL was chosen.' },
+              quote: { type: 'string', description: 'Verbatim quote in the pending event.' },
             },
             required: ['layer', 'content'],
           },
@@ -834,13 +993,14 @@ export function registerTools(ctx, engine, log) {
           items: {
             type: 'object',
             properties: {
-              notebook: { type: 'string', enum: NOTEBOOK_IDS },
+              notebook: { type: 'string', enum: STORED_NOTEBOOK_IDS, description: 'Prefer current categories. The older memory and daily values are accepted for legacy writes.' },
               title: { type: 'string' },
               content: { type: 'string' },
               tags: { type: 'array', items: { type: 'string' } },
               questions: { type: 'array', items: { type: 'string' }, description: 'Up to 4 questions this note can answer, in the user phrasing.' },
               importance: { type: 'number' },
               reason: { type: 'string' },
+              quote: { type: 'string', description: 'Verbatim quote in the pending event.' },
             },
             required: ['notebook', 'content'],
           },
@@ -850,12 +1010,15 @@ export function registerTools(ctx, engine, log) {
     },
     output: captureOutput,
     async execute(args, exec) {
-      const workspace = workspaceOf(exec)
-      const result = await engine.capture({
-        ...(args ?? {}),
-        sessionId: sessionIdOf(exec),
-        workspace,
-      }, 'agent')
+      const context = mutationContext(engine, exec)
+      let result
+      try {
+        result = await engine.capture(args ?? {}, 'agent', { context })
+      } catch (error) {
+        if (engine.getSettings().enhancement?.mode !== 'scoped' && !Object.hasOwn(args ?? {}, 'records')) throw error
+        return { saved: false, trigger: args?.trigger ?? 'manual', created: 0, skipped: 0, errors: 1, pending: 0,
+          outcome: 'rejected', errorDetails: recordErrorResult(error).errors }
+      }
       return {
         saved: result.created.length > 0 || result.skipped.length > 0,
         trigger: result.run.trigger,
@@ -863,6 +1026,8 @@ export function registerTools(ctx, engine, log) {
         skipped: result.skipped.length,
         errors: result.errors.length,
         pending: result.pending,
+        ...(result.outcome && { outcome: result.outcome, results: result.results, mutationId: result.mutationId }),
+        errorDetails: result.errors,
       }
     },
   })
@@ -872,8 +1037,8 @@ export function registerTools(ctx, engine, log) {
     description: 'Report how many memories exist, how they are distributed across layers and how often memory was written or searched.',
     parameters: { type: 'object', properties: {} },
     output: statsOutput,
-    async execute() {
-      const stats = engine.stats()
+    async execute(_args, exec) {
+      const stats = engine.stats(hostScope(exec, engine.getSettings()))
       return stats
     },
   })

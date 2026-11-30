@@ -13,6 +13,7 @@ import {
   DEFAULT_SETTINGS,
   LAYERS,
   NOTEBOOKS,
+  NOTEBOOK_VIEWS,
   SETTINGS_SCHEMA,
   SORT_CHOICES,
   applySettingsPatch,
@@ -20,6 +21,9 @@ import {
   normalizeSettings,
 } from './settings.js'
 import { message } from './store.js'
+import { hostScope } from './read-scope.js'
+import { RECORD_SCHEMA } from './records.js'
+import { createNotebookNavigation, isNotebookProjectHome } from './notebook-navigation.js'
 
 /**
  * 接口前缀。
@@ -38,6 +42,16 @@ export const API_METHODS = [
   'items.search',
   'items.get',
   'notes.index',
+  'notes.context',
+  'notebooks.navigation.get',
+  'notebooks.navigation.save',
+  'records.form',
+  'records.evidence',
+  'records.candidates',
+  'records.review',
+  'records.review.batch',
+  'records.convert',
+  'legacy.review.list',
   'items.create',
   'items.update',
   'items.delete',
@@ -65,6 +79,7 @@ export const API_METHODS = [
   'diff',
   'pitfalls.list',
   'pitfalls.record',
+  'pitfalls.update',
   'pitfalls.check',
   'data.export',
   'data.import',
@@ -93,7 +108,14 @@ export const API_METHODS = [
 function createMethods(engineOf, context = {}) {
   const engine = () => engineOf()
   const store = context.store
+  const navigation = createNotebookNavigation(engineOf, context.profileDirectory)
   const startedAt = context.startedAt ?? Date.now()
+  const managementScope = (params) => hostScope({
+    role: 'user',
+    sessionId: 'memory-admin',
+    workspace: params?.workspace,
+    projectId: params?.projectId,
+  }, engine().getSettings())
 
   const createError = (code, text) => {
     const error = new Error(text)
@@ -115,6 +137,7 @@ function createMethods(engineOf, context = {}) {
       return {
         ...status,
         settings,
+        notebookViews: NOTEBOOK_VIEWS,
         schema: SETTINGS_SCHEMA,
         defaults: DEFAULT_SETTINGS,
         sortChoices: SORT_CHOICES,
@@ -179,21 +202,69 @@ function createMethods(engineOf, context = {}) {
     'items.search'(params) {
       return engine().searchItems(params ?? {})
     },
-    'items.get'(params) {
-      const item = engine().getItem(String(params?.id ?? ''))
+    async 'items.get'(params) {
+      const item = await engine().getItemWithEvidence(String(params?.id ?? ''), undefined, {
+        revision: params?.revision, hash: params?.hash, inputs: params?.inputs,
+        historyRevision: params?.historyRevision,
+      })
       if (item === undefined) throw notFound(params?.id)
-      return { item }
+      return { item, projectHome: isNotebookProjectHome(item) }
     },
     'notes.index'(params) {
       return engine().notesIndex(params ?? {})
     },
+    'notebooks.navigation.get'(params) {
+      return navigation.get(params)
+    },
+    'notebooks.navigation.save'(params) {
+      return navigation.save(params)
+    },
+    'notes.context'(params) {
+      return engine().memoryContextWithEvidence(() => managementScope(params), {
+        query: params?.query,
+        full: params?.full === true,
+      })
+    },
+    'records.form'() {
+      return RECORD_SCHEMA
+    },
+    'records.evidence'(params) {
+      return engine().issueReviewEvidence({ quote: params?.quote, reason: params?.reason, context: managementScope(params) })
+    },
+    'records.candidates'(params) {
+      return { items: engine().recordCandidates({ limit: params?.limit }) }
+    },
+    'records.review'(params) {
+      const { id, ...input } = params ?? {}
+      return engine().reviewRecord(String(id ?? ''), input, 'user')
+    },
+    'records.review.batch'(params) {
+      return engine().reviewRecordsBatch(params ?? {}, 'user')
+    },
+    'records.convert'(params) {
+      const { id, workspace, projectId, ...input } = params ?? {}
+      return engine().convertLegacyRecord(String(id ?? ''), input, 'user', {
+        context: managementScope({ workspace, projectId }),
+      })
+    },
+    'legacy.review.list'(params) {
+      return engine().legacyReview(params ?? {})
+    },
     async 'items.create'(params) {
+      if (params?.record !== undefined) {
+        const { workspace, projectId, ...input } = params
+        return engine().createItem(input, 'user', { context: managementScope({ workspace, projectId }) })
+      }
       const item = await engine().createItem(params ?? {}, 'user')
       return { item }
     },
     async 'items.update'(params) {
       const id = String(params?.id ?? '')
       const patch = params?.patch ?? params ?? {}
+      if (patch.record !== undefined) {
+        const { workspace, projectId, id: _id, ...input } = patch
+        return engine().updateItem(id, input, 'user', { context: managementScope({ workspace, projectId }) })
+      }
       const item = await engine().updateItem(id, patch, 'user')
       return { item }
     },
@@ -283,6 +354,10 @@ function createMethods(engineOf, context = {}) {
     },
     async 'pitfalls.record'(params) {
       return engine().recordPitfall(params ?? {}, 'user')
+    },
+    async 'pitfalls.update'(params) {
+      const { id, ...input } = params ?? {}
+      return engine().updatePitfall(String(id ?? ''), input, 'user')
     },
     async 'pitfalls.check'(params) {
       return engine().checkPitfalls(params ?? {})
@@ -422,13 +497,14 @@ function notFound(id) {
 export function mountApi(webServer, engineAccessor, log, options = {}) {
   // 既接受引擎实例（测试里直接传），也接受取值函数（运行时用来跨代取到最新引擎）。
   const engineOf = typeof engineAccessor === 'function' ? engineAccessor : () => engineAccessor
-  const methods = createMethods(engineOf, { store: options.store, startedAt: options.startedAt })
+  const methods = createMethods(engineOf, { store: options.store, startedAt: options.startedAt,
+    profileDirectory: options.profileDirectory })
   const basePath = typeof options.path === 'string' && options.path !== '' ? options.path : API_PATH
   return webServer.register({
     kind: 'prefix',
     path: basePath,
     handler: (req, res) => {
-      handleRequest(req, res, methods, log, basePath).catch((error) => {
+      handleRequest(req, res, methods, log, basePath, options.authorize).catch((error) => {
         log('warn', `接口异常：${message(error)}`)
         sendJson(res, 500, { ok: false, error: { code: 'internal', message: message(error) } })
       })
@@ -436,9 +512,18 @@ export function mountApi(webServer, engineAccessor, log, options = {}) {
   })
 }
 
-async function handleRequest(req, res, methods, log, basePath = API_PATH) {
+async function handleRequest(req, res, methods, log, basePath, authorize) {
   if (!isTrustedRequest(req)) {
     sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '请求来源不受信任' } })
+    return
+  }
+  const rejection = typeof authorize === 'function' ? await authorize(req) : 401
+  if (rejection !== undefined) {
+    const status = rejection === 403 ? 403 : 401
+    sendJson(res, status, { ok: false, error: {
+      code: status === 403 ? 'forbidden' : 'authentication_required',
+      message: status === 403 ? '请求来源不受信任' : '请通过已登录的 DSH 界面打开记忆管理。',
+    } })
     return
   }
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -457,8 +542,14 @@ async function handleRequest(req, res, methods, log, basePath = API_PATH) {
     return
   }
   const handler = methods[method]
-  if (handler === undefined) {
+  if (!Object.hasOwn(methods, method) || handler === undefined) {
     sendJson(res, 404, { ok: false, error: { code: 'unknown_method', message: `未知接口 ${method}` } })
+    return
+  }
+  if ((method === 'notebooks.navigation.get'
+    || /\.(?:create|update|delete|save|reset|run|apply|decide|restore|rebuild|review(?:\.batch)?|convert|resolve|record|import|tick|bulk|evidence)$/.test(method))
+    && req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'POST required' } })
     return
   }
   try {
@@ -466,9 +557,14 @@ async function handleRequest(req, res, methods, log, basePath = API_PATH) {
     sendJson(res, 200, { ok: true, value })
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : 'bad_request'
-    const status = code === 'NOT_FOUND' ? 404 : code === 'DISABLED' ? 409 : 400
+    const status = code === 'NOT_FOUND' ? 404
+      : ['DISABLED', 'REVISION_CONFLICT', 'IDEMPOTENCY_CONFLICT'].includes(code) ? 409
+        : code === 'WRITE_FORBIDDEN' ? 403 : 400
     if (status >= 500) log('warn', `接口 ${method} 失败：${message(error)}`)
-    sendJson(res, status, { ok: false, error: { code, message: message(error) } })
+    sendJson(res, status, { ok: false, error: {
+      code, message: message(error),
+      ...(typeof error?.path === 'string' && { path: error.path, retryable: error.retryable === true }),
+    } })
   }
 }
 

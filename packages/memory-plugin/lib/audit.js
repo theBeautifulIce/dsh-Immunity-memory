@@ -8,6 +8,8 @@
  * 选择放行，不能因为审计组件本身影响正常对话。
  */
 import { randomUUID } from 'node:crypto'
+import { hostScope } from './read-scope.js'
+import { isDescriptiveRecord } from './records.js'
 
 const AUDIT_TOOLS = new Set(['memory_write', 'memory_update'])
 const MAX_QUOTE = 4000
@@ -149,25 +151,45 @@ export function createAuditHook({
     // deny 文案在任何存储故障下都能带上正文。
     const action = call.name === 'memory_update' ? 'update' : 'create'
     const targetId = typeof call?.arguments?.id === 'string' ? call.arguments.id : null
+    const structured = isDescriptiveRecord(call.arguments?.record)
+    const { id: _id, ...input } = call.arguments ?? {}
+    const context = hostScope(call, settings)
+    let structuredPreview
+    if (structured) {
+      try {
+        structuredPreview = await engine.descriptiveAuditPreview(input, targetId, context)
+      } catch {
+        // The write path reports validation failures without handing their data to the auditor.
+        return next()
+      }
+    }
     // 更新场景把旧条目快照一起交给裁判：只看新正文时，「改好了」和「改坏了」
     // 在提示词里长得一样。拿不到旧内容就按无旧内容处理，不阻断审计。
-    let before = null
-    if (action === 'update' && targetId !== null) {
+    let before = structuredPreview?.before ? sanitizePayload(structuredPreview.before) : null
+    if (!structured && action === 'update' && targetId !== null) {
       try {
-        const existing = typeof engine.getItem === 'function' ? engine.getItem(targetId) : undefined
+        const existing = typeof engine.getItem === 'function'
+          ? engine.getItem(targetId, context.sessionId === null ? undefined : context) : undefined
         if (existing !== undefined && existing !== null) before = sanitizePayload(existing)
       } catch (error) {
         log('warn', `读取待更新条目失败，审计不带旧内容：${error?.message ?? error}`)
       }
     }
+    const proposed = structured ? sanitizePayload({
+      type: 'note', notebook: input.record.kind, title: input.record.summary,
+      content: JSON.stringify(input.record.payload, null, 2),
+      layer: input.layer ?? (input.record.scope === 'session' ? 'L7' : 'L4'),
+      quote: structuredPreview.sourceQuote,
+    }) : sanitizePayload(call.arguments)
     const pending = {
       tool: call.name,
       action,
       targetId,
-      layer: typeof call?.arguments?.layer === 'string' ? call.arguments.layer : null,
-      title: truncate(String(call?.arguments?.title ?? call?.arguments?.content ?? ''), 160),
-      proposed: sanitizePayload(call.arguments),
+      layer: typeof proposed.layer === 'string' ? proposed.layer : null,
+      title: truncate(String(proposed.title ?? proposed.content ?? ''), 160),
+      proposed,
       before,
+      structured,
     }
     let run
     try {
@@ -176,8 +198,8 @@ export function createAuditHook({
         status: 'running',
         ...pending,
         callId: String(call.callId ?? ''),
-        sessionId: sourceSessionId(call.agent),
-        sourceQuote: sourceQuote(call.agent, log),
+        sessionId: structured ? context.sessionId : sourceSessionId(call.agent),
+        sourceQuote: structured ? structuredPreview.sourceQuote : sourceQuote(call.agent, log),
         startedAt: new Date(started).toISOString(),
         enforced: config.enforce !== false,
       })
@@ -253,15 +275,30 @@ export function createAuditHook({
         const enforce = config.enforce !== false
           && (verdict.verdict === 'needs_user' || verdict.confidence >= number(config.minConfidence, 0.7))
         const blockable = enforce && (verdict.verdict === 'reject' || verdict.verdict === 'needs_user')
+        let candidate
+        let candidateError
+        if (structured && blockable && status !== 'failed') {
+          try {
+            const result = await engine.stageDescriptiveAudit(input, targetId, context)
+            if (result.state === 'candidate') candidate = result
+          } catch (error) {
+            candidateError = truncate(String(error?.message ?? error), 500)
+          }
+        }
         const finished = await finish(run, status, {
           verdict: verdict.verdict,
           confidence: verdict.confidence,
           reason: verdict.reason,
           usage,
           enforced: blockable,
-          error: result?.stopReason && result.stopReason !== 'completed' ? String(result.stopReason) : undefined,
+          error: result?.stopReason && result.stopReason !== 'completed' ? String(result.stopReason) : candidateError,
+          ...(candidate && { appliedItemId: candidate.itemId }),
         }, started)
         if (status === 'failed') return next()
+        if (structured && blockable) {
+          const prefix = candidate ? '记事本记录已进入待审核队列' : '记事本记录未通过审计'
+          return { kind: 'deny', reason: denyReasonText(prefix, verdict.reason, pending), auditRunId: finished.id }
+        }
         if (verdict.verdict === 'reject' && enforce) {
           return { kind: 'deny', reason: denyReasonText('记忆审计拒绝', verdict.reason || '与用户原话不一致', pending), auditRunId: finished.id }
         }
@@ -322,17 +359,24 @@ function auditPrompt(run, settings) {
     ? `更新（目标条目 ${run?.targetId ?? '未知'}）`
     : '创建'
   const before = run?.before ?? null
+  const descriptive = run?.structured === true
   return [
     '你是一个独立的记忆写入审计员。你没有工具，也不能修改任何内容。',
     '你的任务不是只看「用户原话里有没有这句话」，而是判断这条写入在两个维度上是否成立：',
-    '一、依据：内容能不能归到用户身上（用户原话直接支持、用户明确要求记录，或从用户给的材料里能直接读出）。',
+    descriptive
+      ? '一、依据：人物观察、事件经过与踩坑过程是否有来源，观点是否明确标出提出者。可保留有依据的智能体观点，归属应清楚。'
+      : '一、依据：内容能不能归到用户身上（用户原话直接支持、用户明确要求记录，或从用户给的材料里能直接读出）。',
     '二、固化收益：把它写进长期记忆，对以后的对话有没有实际用处。',
     '判断规则：',
-    '1. approve：两个维度都成立。内容是可复用的用户偏好、决定、约束、稳定事实、约定、纠错或项目结论，以后检索到它能省掉一次追问。',
+    descriptive
+      ? '1. approve：观察与观点表达清楚、归属明确，记录值得以后回查。'
+      : '1. approve：两个维度都成立。内容是可复用的用户偏好、决定、约束、稳定事实、约定、纠错或项目结论，以后检索到它能省掉一次追问。',
     '2. reject：任一维度不成立。包括与用户原话矛盾、把助手猜测当成用户事实、来源不明；也包括虽然不矛盾但没有长期价值的内容——纯复述刚说过的话、一次性的临时状态、过程流水账、只对当前轮有意义的细节、为了凑层级而写的空泛总结。',
     '3. merge：内容有价值，但表达、粒度或层级不合适，或与旧条目相比只是换了说法而没有实质改进；在 reason 里说明应该怎么改、是否更应该更新已有条目。',
     '4. needs_user：依据和收益里至少一项无法判断，不要编造理由。',
-    '「用户原话里出现过」是通过审计的必要条件，不是充分条件：原话支持但内容对以后没用，仍然 reject；用户明确要求记住的稳定事实，即使不是逐字原话，也可以 approve。',
+    descriptive
+      ? '来源用于核验事件经过和人物观察。智能体自己的观点填在 opinion，opinionBy 写明归属。'
+      : '「用户原话里出现过」是通过审计的必要条件，不是充分条件：原话支持但内容对以后没用，仍然 reject；用户明确要求记住的稳定事实，即使不是逐字原话，也可以 approve。',
     '更新场景会附旧内容：对比新旧两版，只有新版本确实更准确、更完整或更克制时才 approve；新版本删掉关键信息或把好条目改坏时 reject。',
     `置信度低于 ${minimum} 时，approve/merge 不会强制拦截，只记录为未强制执行；reject/needs_user 仍按证据判断。`,
     '只输出一个 JSON 对象，不要输出 Markdown 或解释：',
@@ -344,8 +388,8 @@ function auditPrompt(run, settings) {
     '待写入记忆：',
     `动作：${target}`,
     `类型：${kind}`,
-    `层级：${run?.layer ?? '未指定'}`,
-    `标题：${run?.title ?? ''}`,
+    `层级：${proposed.layer ?? '未指定'}`,
+    `标题：${proposed.title ?? ''}`,
     `内容：${promptContent(proposed.content)}`,
     ...(meta.length > 0 ? [`元数据：${meta.join(' ｜ ')}`] : []),
     ...(before !== null ? [

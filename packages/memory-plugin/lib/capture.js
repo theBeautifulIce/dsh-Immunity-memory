@@ -12,6 +12,7 @@ export const CAPTURE_TRIGGERS = [
   'user_unhappy',
   'user_happy',
   'self_correction',
+  'artifact_verified',
   'small_review',
   'large_review',
   'manual',
@@ -23,6 +24,7 @@ export const CAPTURE_LABELS = {
   user_unhappy: { zh: '用户不满', en: 'User unhappy' },
   user_happy: { zh: '用户满意', en: 'User happy' },
   self_correction: { zh: '智能体自省', en: 'Self correction' },
+  artifact_verified: { zh: '项目产物已核验', en: 'Project artifact verified' },
   small_review: { zh: '小时回顾', en: 'Hourly review' },
   large_review: { zh: '每日回顾', en: 'Daily review' },
   manual: { zh: '手动捕获', en: 'Manual capture' },
@@ -37,7 +39,7 @@ const TRIGGER_PATTERNS = [
   {
     trigger: 'user_remember',
     reason: '要求记住',
-    pattern: /(记住|记下|别忘了|不要忘|帮我记|替我记|保存下来|留个记录|以后.{0,10}(要|不要|都))/i,
+    pattern: /(记住|记下|别忘了|不要忘|帮我记|替我记|保存下来|留个记录|以后.{0,10}(要|不要|都)|确认(?:本项目|全局)今后启用|确认仅本轮启用)/i,
   },
   {
     trigger: 'user_unhappy',
@@ -52,6 +54,11 @@ const TRIGGER_PATTERNS = [
 ]
 
 const SELF_PATTERN = /(我(刚才|之前|上面)?(说错|搞错|理解错|错了|漏了)|抱歉.{0,12}(我|刚才)|修正一下|纠正一下|实际上应该|不应该这样|我重新来)/i
+const DO_NOT_REMEMBER = /(?:不要|不用|无需|不必|别)(?:把.{0,20})?(?:记住|记录|记下|保存|写入记忆)|\b(?:do not|don't|never)\s+(?:remember|record|save|store|retain)\b/iu
+
+export function isDoNotRemember(value) {
+  return DO_NOT_REMEMBER.test(String(value ?? ''))
+}
 
 /** 从消息对象里取出纯文本；兼容字符串、内容块数组和嵌套 message。 */
 export function messageText(value) {
@@ -78,9 +85,11 @@ export function messageText(value) {
 /** 用户消息的即时信号；同一条消息可以同时命中多个。 */
 export function detectUserSignals(text) {
   const source = String(text ?? '')
-  if (source.trim() === '') return []
+  if (source.trim() === '' || isDoNotRemember(source)) return []
+  const unhappy = TRIGGER_PATTERNS.find((rule) => rule.trigger === 'user_unhappy').pattern.test(source)
   const found = []
   for (const rule of TRIGGER_PATTERNS) {
+    if (unhappy && rule.trigger === 'user_happy') continue
     const match = rule.pattern.exec(source)
     if (match === null) continue
     found.push({
@@ -103,6 +112,60 @@ export function detectAssistantSignals(text) {
     reason: '自省/修正',
     excerpt: excerptAround(source, match.index, match[0].length),
   }]
+}
+
+// A replay event carries the source that was committed to the model surface.
+// A user-role projection is also a user/message, so the role alone is insufficient.
+export function captureSignalFromEvent(event, context) {
+  const observed = sourceMessageFromEvent(event)
+  if (!observed) return undefined
+  const { role, text } = observed
+  const signals = role === 'user' ? detectUserSignals(text) : detectAssistantSignals(text)
+  const signal = signals.find((entry) => entry.trigger === 'user_remember') ?? signals[0]
+  return signal && {
+    ...signal, ...observed, context,
+    eventId: Number.isSafeInteger(event.seq) ? String(event.seq) : undefined,
+    sequence: event.seq,
+  }
+}
+
+export function sourceMessageFromEvent(event) {
+  if (event?.surfaceOp === 'replace' || event?.surfaceOp?.op === 'replace') return undefined
+  const role = event?.type === 'user/message' && event.data?.role === 'user' && event.data?.source?.kind === 'user'
+    ? 'user' : event?.type === 'assistant/message' && event.data?.interrupted !== true ? 'assistant' : null
+  if (!role) return undefined
+  const text = messageText(event)
+  return { role, text }
+}
+
+export function verifiedToolOutcomes(events) {
+  const calls = new Map()
+  const outcomes = []
+  for (const event of events) {
+    const data = event?.data
+    if (event?.type === 'tool/call' && typeof data?.callId === 'string' && typeof data.name === 'string') {
+      calls.set(data.callId, { name: data.name, turn: data.turn, step: data.step, seq: event.seq })
+    }
+    if (event?.type !== 'tool/result' || event.surfaceOp === 'replace' || event.surfaceOp?.op === 'replace') continue
+    const message = data?.message
+    const source = message?.source
+    const call = calls.get(source?.callId)
+    const result = message?.role === 'tool' && message.toolCallId === source?.callId ? message
+      : message?.role === 'user' ? message.content?.find((entry) => entry.type === 'tool-result' && entry.toolCallId === source?.callId) : null
+    if (!call || source.kind !== 'tool' || call.turn !== data.turn || call.step !== data.step
+      || event.sourceEventSeqs?.includes(call.seq) !== true || !result) continue
+    calls.delete(source.callId)
+    outcomes.push({ name: call.name, succeeded: result.isError === false && !data.error })
+  }
+  return outcomes
+}
+
+export function conversationObservation(event) {
+  const source = sourceMessageFromEvent(event)
+  if (source?.role !== 'user' || !Number.isSafeInteger(event.seq)) return undefined
+  const { text } = source
+  if (!text.trim() || isDoNotRemember(text)) return undefined
+  return { text, eventId: String(event.seq), sequence: event.seq }
 }
 
 export function captureLabel(trigger, lang = 'zh') {
@@ -134,6 +197,7 @@ export function findNoteDuplicate(items, input, threshold = 0.92) {
   const notebook = input?.notebook
   for (const item of items ?? []) {
     if (item.type !== 'note' || item.notebook !== notebook) continue
+    if ((item.workspace ?? null) !== (input.workspace ?? null) || item.record || item.source?.orchestra) continue
     if (item.status === 'archived' || item.supersededBy !== null && item.supersededBy !== undefined) continue
     const candidate = normalizeNoteText(item.content)
     if (candidate === target) return { item, score: 1, exact: true }

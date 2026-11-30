@@ -9,12 +9,13 @@ package search
 import (
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
-		"dsh-memory-service/internal/text"
+	"dsh-memory-service/internal/text"
 )
 
 // Filters 是检索过滤条件。
@@ -50,17 +51,18 @@ type Hit struct {
 
 // Options 是一次查询的参数。
 type Options struct {
-	Query         string  `json:"query"`
-	Limit         int     `json:"limit"`
-	Filters       Filters `json:"filters"`
-	Weights       Weights `json:"weights"`
-	Semantic      bool    `json:"semantic"`
-	Graph         bool    `json:"graph"`
-	GraphDepth    int     `json:"graphDepth"`
-	GraphSeeds    int     `json:"graphSeeds"`
-	GraphMinEdge  float64 `json:"graphMinWeight"`
-	CandidateCap  int     `json:"candidateCap"`
-	IncludeBodies bool    `json:"-"`
+	Query         string   `json:"query"`
+	AllowedIDs    []string `json:"allowedIds"`
+	Limit         int      `json:"limit"`
+	Filters       Filters  `json:"filters"`
+	Weights       Weights  `json:"weights"`
+	Semantic      bool     `json:"semantic"`
+	Graph         bool     `json:"graph"`
+	GraphDepth    int      `json:"graphDepth"`
+	GraphSeeds    int      `json:"graphSeeds"`
+	GraphMinEdge  float64  `json:"graphMinWeight"`
+	CandidateCap  int      `json:"candidateCap"`
+	IncludeBodies bool     `json:"-"`
 }
 
 // Engine 是无状态检索引擎（所有数据在 SQLite 里）。
@@ -100,25 +102,30 @@ func (e *Engine) Search(options Options) ([]Hit, error) {
 		return []Hit{}, nil
 	}
 
-	fulltext, err := e.fulltextScores(options.Query, cap)
-	if err != nil {
-		return nil, err
-	}
 	allowed, err := e.filterIDs(options.Filters)
 	if err != nil {
 		return nil, err
 	}
-	candidates := make([]string, 0, len(fulltext))
-	for _, entry := range fulltext {
-		if allowed != nil {
-			if _, ok := allowed[entry.ID]; !ok {
-				continue
+	if options.AllowedIDs != nil {
+		scoped := make(map[string]bool, len(options.AllowedIDs))
+		for _, id := range options.AllowedIDs {
+			if allowed == nil || allowed[id] {
+				scoped[id] = true
 			}
 		}
-		candidates = append(candidates, entry.ID)
+		allowed = scoped
 	}
+	if allowed != nil && len(allowed) == 0 {
+		return []Hit{}, nil
+	}
+	fulltext, err := e.fulltextScores(options.Query, cap, allowed)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]string, 0, len(fulltext))
 	basic := map[string]float64{}
 	for _, entry := range fulltext {
+		candidates = append(candidates, entry.ID)
 		basic[entry.ID] = entry.Score
 	}
 
@@ -143,7 +150,7 @@ func (e *Engine) Search(options Options) ([]Hit, error) {
 		for index := 0; index < len(sorted) && index < seedsCount; index++ {
 			seeds = append(seeds, sorted[index].ID)
 		}
-		expanded, err := e.graphBFS(seeds, options.GraphDepth, options.GraphMinEdge, 200)
+		expanded, err := e.graphBFS(seeds, options.GraphDepth, options.GraphMinEdge, 200, allowed)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +212,7 @@ type scored struct {
 	Score float64
 }
 
-func (e *Engine) fulltextScores(query string, limit int) ([]scored, error) {
+func (e *Engine) fulltextScores(query string, limit int, allowed map[string]bool) ([]scored, error) {
 	tokens := text.Tokenize(query)
 	if len(tokens) == 0 {
 		return []scored{}, nil
@@ -218,8 +225,13 @@ func (e *Engine) fulltextScores(query string, limit int) ([]scored, error) {
 		parts = append(parts, fmt.Sprintf("%q", token))
 	}
 	match := strings.Join(parts, " OR ")
-	rows, err := e.db.Query(`SELECT item_id, bm25(items_fts) AS rank FROM items_fts
-		WHERE items_fts MATCH ? ORDER BY rank LIMIT ?`, match, limit)
+	statement := `SELECT item_id, bm25(items_fts) AS rank FROM items_fts WHERE items_fts MATCH ?`
+	args := []any{match}
+	if allowed != nil {
+		statement += " AND item_id IN (SELECT value FROM json_each(?))"
+		args = append(args, encodeIDs(allowed))
+	}
+	rows, err := e.db.Query(statement+" ORDER BY rank, item_id LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -415,6 +427,14 @@ type GraphEdge struct {
 
 // BFS 是导出的图遍历（API 用）。
 func (e *Engine) BFS(seeds []string, maxDepth int, minWeight float64, maxResults int) ([]GraphNode, []GraphEdge, error) {
+	return e.bfs(seeds, maxDepth, minWeight, maxResults, nil)
+}
+
+func (e *Engine) bfs(seeds []string, maxDepth int, minWeight float64, maxResults int, allowed map[string]bool) ([]GraphNode, []GraphEdge, error) {
+	allowedJSON := ""
+	if allowed != nil {
+		allowedJSON = encodeIDs(allowed)
+	}
 	if maxDepth <= 0 {
 		maxDepth = 2
 	}
@@ -429,6 +449,9 @@ func (e *Engine) BFS(seeds []string, maxDepth int, minWeight float64, maxResults
 	}
 	queue := []queued{}
 	for _, seed := range seeds {
+		if allowed != nil && !allowed[seed] {
+			continue
+		}
 		queue = append(queue, queued{id: seed, depth: 0, relevance: 1})
 	}
 	nodes := []GraphNode{}
@@ -444,7 +467,7 @@ func (e *Engine) BFS(seeds []string, maxDepth int, minWeight float64, maxResults
 		if current.depth == maxDepth {
 			continue
 		}
-		neighbors, err := e.neighbors(current.id, minWeight)
+		neighbors, err := e.neighbors(current.id, minWeight, allowedJSON)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -462,9 +485,24 @@ func (e *Engine) BFS(seeds []string, maxDepth int, minWeight float64, maxResults
 	return nodes, edges, nil
 }
 
-func (e *Engine) neighbors(id string, minWeight float64) ([]GraphEdge, error) {
-	rows, err := e.db.Query(`SELECT source_id, target_id, edge_type, COALESCE(weight, 0.5) FROM relationships
-		WHERE (source_id = ? OR target_id = ?) AND COALESCE(weight, 0.5) >= ? LIMIT 200`, id, id, minWeight)
+func encodeIDs(allowed map[string]bool) string {
+	ids := make([]string, 0, len(allowed))
+	for id := range allowed {
+		ids = append(ids, id)
+	}
+	payload, _ := json.Marshal(ids)
+	return string(payload)
+}
+
+func (e *Engine) neighbors(id string, minWeight float64, allowedJSON string) ([]GraphEdge, error) {
+	statement := `SELECT source_id, target_id, edge_type, COALESCE(weight, 0.5) FROM relationships
+		WHERE (source_id = ? OR target_id = ?) AND COALESCE(weight, 0.5) >= ?`
+	args := []any{id, id, minWeight}
+	if allowedJSON != "" {
+		statement += " AND CASE WHEN source_id = ? THEN target_id ELSE source_id END IN (SELECT value FROM json_each(?))"
+		args = append(args, id, allowedJSON)
+	}
+	rows, err := e.db.Query(statement+" ORDER BY weight DESC, id LIMIT 200", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -485,8 +523,8 @@ func (e *Engine) neighbors(id string, minWeight float64) ([]GraphEdge, error) {
 	return out, rows.Err()
 }
 
-func (e *Engine) graphBFS(seeds []string, depth int, minWeight float64, maxResults int) (map[string]float64, error) {
-	nodes, _, err := e.BFS(seeds, depth, minWeight, maxResults)
+func (e *Engine) graphBFS(seeds []string, depth int, minWeight float64, maxResults int, allowed map[string]bool) (map[string]float64, error) {
+	nodes, _, err := e.bfs(seeds, depth, minWeight, maxResults, allowed)
 	if err != nil {
 		return nil, err
 	}
@@ -507,4 +545,3 @@ func (e *Engine) graphBFS(seeds []string, depth int, minWeight float64, maxResul
 func round(value float64) float64 {
 	return math.Round(value*1000) / 1000
 }
-

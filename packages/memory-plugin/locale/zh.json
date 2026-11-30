@@ -1,6 +1,21 @@
 {
   "meta": {
     "title": "记忆插件 (dsh-memory-plugin)",
-    "description": "dsh-Immunity-memory：给 DeepSeek Harness 的跨会话长期记忆。八层记忆、四本记事本、FTS5 + 向量 + 图谱混合检索、模板热切换、固化审计、用量账本与 git 风格变更 diff，本地 SQLite 优先。"
+    "description": "dsh-Immunity-memory：为 DeepSeek Harness 提供跨会话记忆、统一记事本目录、按作用域检索、证据审核与本地存储。"
+  },
+  "notebooks": {
+    "project": "项目记事本",
+    "skill": "技能记事本",
+    "asset": "资产记事本",
+    "persona": "角色画像",
+    "event": "事件观点",
+    "reference": "参考资料",
+    "pitfall": "踩坑笔记",
+    "review": "待审核与整理"
+  },
+  "routing": {
+    "legacy": "旧版",
+    "shadow": "影子对照",
+    "scoped": "项目路由"
   }
 }

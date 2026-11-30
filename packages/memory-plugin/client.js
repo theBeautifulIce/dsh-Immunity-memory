@@ -53,6 +53,7 @@ window.__ModuleLoader__.load({
       const response = await fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
+        keepalive: body.method === 'notebooks.navigation.save',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       })
@@ -63,11 +64,13 @@ window.__ModuleLoader__.load({
       } catch {
         const error = new Error(`接口返回了非 JSON 内容（HTTP ${response.status}）`)
         error.code = 'bad_response'
+        error.status = response.status
         throw error
       }
       if (!response.ok || parsed === null || typeof parsed !== 'object' || parsed.ok !== true) {
         const error = new Error(parsed?.error?.message ?? `HTTP ${response.status}`)
         error.code = parsed?.error?.code ?? `http_${response.status}`
+        error.path = parsed?.error?.path ?? ''
         error.status = response.status
         throw error
       }
@@ -109,6 +112,7 @@ window.__ModuleLoader__.load({
     }
 
     const api = createApi()
+    const accessDenied = (error) => error?.status === 401 || error?.status === 403
 
     // ------------------------------------------------------------ 样式 ----
 
@@ -134,6 +138,18 @@ window.__ModuleLoader__.load({
         border-bottom-color:var(--dsw-alias-brand-primary,#3b82f6) }
       .mp-panel { display:flex; flex-direction:column; gap:12px }
       .mp-toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+      .mp-note-list { list-style:none; padding:0; margin:0 }
+      .mp-note-list li { border-bottom:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,.1)); padding:10px 0 }
+      .mp-note-list li:last-child { border-bottom:none }
+      .mp-note-link { color:var(--dsw-alias-brand-primary,#2163b3); text-align:left; font:inherit;
+        font-weight:600; background:transparent; border:0; padding:4px 0; cursor:pointer }
+      .mp-note-link:hover,.mp-note-link:focus-visible { text-decoration:underline }
+      .mp-note-fields { display:grid; grid-template-columns:minmax(100px,auto) minmax(0,1fr); gap:6px 14px; margin:0 }
+      .mp-note-fields dt { font-weight:600 }
+      .mp-note-fields dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
+      .mp-note-fields ul,.mp-note-fields ol { padding-left:18px; margin:0; white-space:normal }
+      .mp-note-content { white-space:pre-wrap; overflow-wrap:anywhere; margin:0 }
+      .mp-notebook-detail > .mp-title { margin:4px 0 0 }
       .mp-input,.mp-select,.mp-textarea { box-sizing:border-box; font-family:inherit; font-size:13px;
         color:var(--dsw-alias-label-primary,#1f2329); background:var(--dsw-alias-bg-layer-1,#fff);
         border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,.14)); border-radius:8px; padding:6px 9px; outline:none }
@@ -782,8 +798,22 @@ window.__ModuleLoader__.load({
       const [boot, setBoot] = useState(null)
       const [loadError, setLoadError] = useState('')
       const [tab, setTab] = useState('memory')
+      const [notebookView, setNotebookView] = useState(null)
       const [toast, setToast] = useState(null)
       const toastTimer = useRef(null)
+      const pendingNavigation = useRef(Promise.resolve())
+
+      const lostAccess = useCallback((error) => {
+        setBoot(null)
+        setLoadError(error.message)
+      }, [])
+      const loadNavigation = useCallback((storageIdentity) => pendingNavigation.current.catch(() => {})
+        .then(() => api('notebooks.navigation.get', { storageIdentity })), [])
+      const saveNavigation = useCallback((params) => {
+        const pending = pendingNavigation.current.catch(() => {}).then(() => api('notebooks.navigation.save', params))
+        pendingNavigation.current = pending
+        return pending
+      }, [])
 
       const notify = useCallback((text, kind) => {
         setToast({ text, kind: kind ?? 'info' })
@@ -798,10 +828,11 @@ window.__ModuleLoader__.load({
           setLoadError('')
           return value
         } catch (error) {
-          setLoadError(error.message)
+          if (accessDenied(error)) lostAccess(error)
+          else setLoadError(error.message)
           return null
         }
-      }, [])
+      }, [lostAccess])
 
       useEffect(() => {
         let alive = true
@@ -832,10 +863,10 @@ window.__ModuleLoader__.load({
 
       const settings = boot.settings
       const stats = boot.stats ?? {}
+      const storageIdentity = boot.storage?.path ?? settings.storage?.dir ?? ''
       const tabs = [
         { id: 'memory', label: txt('记忆', 'Memories'), count: stats.memories ?? 0 },
-        { id: 'note', label: txt('记事本', 'Notebooks'), count: stats.notes ?? 0 },
-        { id: 'pitfall', label: txt('踩坑', 'Pitfalls'), count: stats.byNotebook?.pitfall ?? 0 },
+        { id: 'notebooks', label: txt('记事本', 'Notebooks') },
         { id: 'diff', label: txt('变更', 'Changes') },
         { id: 'usage', label: txt('用量', 'Usage') },
         { id: 'audit', label: txt('审计', 'Audit'), count: boot.hook?.stats?.pending ?? 0 },
@@ -866,10 +897,10 @@ window.__ModuleLoader__.load({
           key: entry.id,
           type: 'button',
           className: `mp-tab${tab === entry.id ? ' is-active' : ''}`,
-          onClick: () => setTab(entry.id),
+          onClick: () => { setNotebookView(null); setTab(entry.id) },
         }, entry.count === undefined ? entry.label : `${entry.label} ${entry.count}`))),
         toast === null ? null : h('div', { className: `mp-toast${toast.kind === 'error' ? ' is-error' : ''}` }, toast.text),
-        tab === 'memory' || tab === 'note'
+        tab === 'memory'
           ? h(ItemBrowser, {
             key: tab,
             api,
@@ -880,6 +911,10 @@ window.__ModuleLoader__.load({
             onChanged: refreshBoot,
           })
           : null,
+        tab === 'notebooks'
+          ? h(StructuredNotebooks, { key: storageIdentity, api, lang, views: boot.notebookViews ?? [], initialView: notebookView,
+            storageIdentity, loadNavigation, saveNavigation, onAccessLost: lostAccess, notify, onChanged: refreshBoot })
+          : null,
         tab === 'settings'
           ? h(SettingsPanel, {
             api,
@@ -889,9 +924,6 @@ window.__ModuleLoader__.load({
             onSaved: refreshBoot,
           })
           : null,
-        tab === 'pitfall'
-          ? h(PitfallPanel, { api, lang, notify, onChanged: refreshBoot })
-          : null,
         tab === 'diff'
           ? h(DiffPanel, { api, lang, notify })
           : null,
@@ -899,7 +931,8 @@ window.__ModuleLoader__.load({
           ? h(UsagePanel, { api, lang, boot, notify })
           : null,
         tab === 'audit'
-          ? h(AuditPanel, { api, lang, boot, notify, onChanged: refreshBoot })
+          ? h(AuditPanel, { api, lang, boot, notify, onChanged: refreshBoot,
+            onOpenNotebookReview: () => { setNotebookView('review'); setTab('notebooks') } })
           : null,
         tab === 'consolidate'
           ? h(ConsolidationPanel, { api, lang, boot, notify, onChanged: refreshBoot })
@@ -908,6 +941,688 @@ window.__ModuleLoader__.load({
           ? h(MaintenancePanel, { api, lang, boot, notify, onChanged: refreshBoot })
           : null,
       )
+    }
+
+    const RECORD_LABELS = {
+      rule: ['规则', 'Rule'], preference: ['偏好', 'Preference'], fact: ['事实', 'Fact'],
+      decision: ['决定', 'Decision'], todo: ['待办', 'To-do'], project: ['项目首页', 'Project'],
+      process: ['过程笔记', 'Process note'], skill: ['技能', 'Skill'], asset: ['资产', 'Asset'],
+      persona: ['角色画像', 'Person profile'], event: ['事件观点', 'Event and perspective'],
+      pitfall: ['踩坑笔记', 'Pitfall'], problem: ['现象或报错', 'Symptom or error'],
+      cause: ['根因', 'Root cause'], solution: ['解决办法', 'Solution'], prevention: ['预防措施', 'Prevention'],
+      name: ['姓名或角色', 'Name or role'], observations: ['观察', 'Observations'], eventName: ['事件', 'Event'],
+      observation: ['观察到的情况', 'Observation'], opinion: ['观点', 'Perspective'], opinionBy: ['观点归属', 'Perspective by'],
+      occurredAt: ['发生时间', 'Occurred at'],
+      global: ['全局', 'Global'], session: ['会话', 'Session'],
+      planned: ['计划中', 'Planned'], active: ['进行中', 'In progress'], blocked: ['受阻', 'Blocked'],
+      done: ['已完成', 'Done'], archived: ['已归档', 'Archived'],
+      when: ['触发条件', 'When'], action: ['动作', 'Action'], verify: ['完成检查', 'Verification'],
+      exceptions: ['例外', 'Exceptions'], value: ['值', 'Value'], subject: ['对象', 'Subject'],
+      attribute: ['属性', 'Attribute'], unit: ['单位', 'Unit'], context: ['背景', 'Context'],
+      choice: ['选项', 'Choice'], rationale: ['理由', 'Rationale'], revisitWhen: ['复核条件', 'When to revisit'],
+      doneWhen: ['完成条件', 'Completion criteria'], dependsOn: ['依赖键', 'Dependency keys'],
+      goal: ['目标', 'Goal'], status: ['状态', 'Status'], next: ['下一步', 'Next steps'],
+      blockers: ['阻塞', 'Blockers'], parentKey: ['父项目键', 'Parent project key'],
+      result: ['结果', 'Result'], artifactKeys: ['产物键', 'Artifact keys'], triggers: ['适用任务', 'Triggers'],
+      excludes: ['排除条件', 'Exclusions'], prerequisites: ['前置条件', 'Prerequisites'],
+      steps: ['有序步骤', 'Ordered steps'], checks: ['验收项', 'Checks'], assetKeys: ['资产键', 'Asset keys'],
+      locatorKind: ['位置类型', 'Locator type'], locator: ['位置', 'Locator'], usage: ['用法', 'Usage'],
+      inputs: ['所需输入', 'Inputs'], check: ['核验方法', 'Check'], versionHint: ['版本或 SHA-256 指纹', 'Version or SHA-256 fingerprint'],
+    }
+
+    function LegacyReviewHints({ hint, lang, compact = false }) {
+      const src = hint?.sourceHint
+      const audit = hint?.auditHint
+      if (!src && !audit && !hint?.itemDigest) return null
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const workspace = src?.workspace ? [txt('建议工作区', 'Suggested workspace'), src.workspace] : null
+      const read = [
+        workspace,
+        src?.workspaceConflict ? [txt('工作区', 'Workspace'), txt('现有归属与会话记录冲突', 'Stored workspace differs from the session log')] : null,
+        src?.sessionId ? [txt('会话', 'Session'), src.sessionId] : null,
+        src?.seq != null ? [txt('事件序号', 'Event sequence'), src.seq] : null,
+        src?.verification ? [txt('原话核验', 'Quote verification'), src.verification === 'verified'
+          ? txt('历史原话已匹配', 'Matched to the original message') : txt('待核', 'Pending verification')] : null,
+        !compact && audit?.at ? [txt('历史审计', 'Audit history'),
+          [audit.at, audit.itemVersion == null ? null : `r${audit.itemVersion}`].filter(Boolean).join(' · ')] : null,
+        !compact && hint?.itemDigest ? [txt('原记录摘要值', 'Source record digest'), hint.itemDigest] : null,
+      ].filter(Boolean)
+      return read.length ? h('dl', { className: 'mp-sub', 'aria-label': txt('历史来源线索', 'Historical source hints') },
+        ...read.flatMap(([label, value]) => [h('dt', { key: label }, label), h('dd', { key: label + '-value' }, value)])) : null
+    }
+
+    function RecordForm({ api, lang, schema, source, kind, parent, onClose, onSaved }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const label = (name) => RECORD_LABELS[name]?.[lang === 'zh' ? 0 : 1] ?? name
+      const existing = source?.record?.pendingRevision ?? source?.record
+      const [type, setType] = useState(existing?.kind ?? kind)
+      const [scope, setScope] = useState(existing?.scope ?? 'project')
+      const suggestedWorkspace = source?.legacyReview?.sourceHint?.workspaceConflict
+        ? undefined : source?.legacyReview?.sourceHint?.workspace
+      const [workspace, setWorkspace] = useState(source?.workspace ?? suggestedWorkspace ?? parent?.workspace ?? '')
+      const [projectId, setProjectId] = useState(existing?.projectId ?? parent?.record?.projectId ?? '')
+      const [key, setKey] = useState(existing?.key ?? '')
+      const [summary, setSummary] = useState(existing?.summary ?? source?.title ?? '')
+      const [ttl, setTtl] = useState(String(existing?.ttlDays ?? source?.ttlDays ?? ''))
+      const [refs, setRefs] = useState((existing?.evidenceRefs ?? []).join('\n'))
+      const [quote, setQuote] = useState('')
+      const [reason, setReason] = useState('')
+      const [fields, setFields] = useState(existing?.payload
+        ?? (kind === 'pitfall' ? source?.pitfall : undefined)
+        ?? (parent ? { parentKey: parent.record.key } : {}))
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [intent] = useState(() => globalThis.crypto?.randomUUID?.() ?? `panel-${Date.now()}-${Math.random()}`)
+      const def = schema.$defs[type]
+      const note = ['project', 'process', 'skill', 'asset', 'persona', 'event', 'pitfall'].includes(type)
+      const lines = (value) => String(value ?? '').split('\n').map((line) => line.trim()).filter(Boolean)
+      const field = (id, title, value, onChange, props = {}) => h('label', { className: 'mp-field', key: id },
+        h('span', null, title),
+        h(props.multiline ? 'textarea' : 'input', {
+          className: props.multiline ? 'mp-textarea' : 'mp-input',
+          value, onChange: (event) => onChange(event.target.value), disabled: props.disabled,
+          'aria-label': title,
+          'aria-invalid': error?.path === id || undefined,
+          type: props.inputType ?? 'text', rows: props.multiline ? 3 : undefined,
+        }),
+        error?.path === id ? h('span', { role: 'alert', className: 'mp-sub' }, error.message) : null)
+      const select = (name, title, value, onChange, values, disabled = false) => h('label', { className: 'mp-field', key: name },
+        h('span', null, title),
+        h('select', { className: 'mp-select', value, disabled, onChange: (event) => onChange(event.target.value) },
+          values.map((choice) => h('option', { key: choice, value: choice },
+            name === '/record/scope' && choice === 'project' ? txt('项目', 'Project') : label(choice)))))
+      const location = { workspace: workspace.trim(), projectId: projectId.trim() || undefined }
+      const readDef = (property) => property.$ref ? schema.$defs[property.$ref.split('/').at(-1)] : property
+      async function attest() {
+        setBusy(true)
+        setError(null)
+        try {
+          const result = await api('records.evidence', { ...location, quote, reason })
+          setRefs((previous) => [...lines(previous), result.evidenceRef].join('\n'))
+          setQuote('')
+          setReason('')
+        } catch (failure) {
+          setError(failure)
+        } finally { setBusy(false) }
+      }
+      async function save() {
+        setBusy(true)
+        setError(null)
+        try {
+          const payload = {}
+          for (const [name, definition] of Object.entries(def.properties)) {
+            const property = readDef(definition)
+            const raw = fields[name] ?? ''
+            if (raw === '' && !def.required.includes(name)) continue
+            if (property.type === 'array') payload[name] = Array.isArray(raw) ? raw : lines(raw)
+            else if (type === 'fact' && name === 'value') {
+              try {
+                const scalar = JSON.parse(raw)
+                payload[name] = typeof scalar === 'number' || typeof scalar === 'boolean' ? scalar : String(raw)
+              } catch { payload[name] = String(raw) }
+            } else payload[name] = String(raw).trim()
+          }
+          const record = { schemaVersion: 2, kind: type, key: key.trim(), summary: summary.trim(), scope,
+            evidenceRefs: lines(refs), payload }
+          const input = { ...location, record, mutationId: intent,
+            ...(note ? {} : { ttlDays: Number(ttl) }),
+            ...(source ? { expectedRevision: existing?.revision ?? source.version } : {}) }
+          const result = source == null ? await api('items.create', input)
+            : existing == null ? await api('records.convert', { id: source.id, ...input })
+              : await api('items.update', { id: source.id, patch: input })
+          await onSaved(result.itemId, result.state)
+        } catch (failure) {
+          setError(failure)
+        } finally { setBusy(false) }
+      }
+      return h('div', { className: 'mp-panel' },
+        h('h3', null, source ? txt('编辑记录', 'Edit record') : txt('新建结构化记录', 'New structured record')),
+        source?.legacyReview ? h(LegacyReviewHints, { hint: source.legacyReview, lang }) : null,
+        error ? h('p', { role: 'alert', className: 'mp-sub' }, [error.path, error.message].filter(Boolean).join(' · ')) : null,
+        select('/record/kind', txt('种类', 'Kind'), type, (value) => {
+          setType(value)
+          setFields({})
+          if (['project', 'process', 'persona', 'event'].includes(value)) setScope('project')
+        }, schema.properties.kind.enum.filter((candidate) => source == null || existing != null
+          || ['project', 'process', 'skill', 'asset', 'persona', 'event', 'pitfall'].includes(candidate)), existing != null || parent != null),
+        select('/record/scope', txt('作用域', 'Scope'), scope, setScope,
+          scope === 'session' ? ['session'] : ['project', 'global'],
+          source != null || parent != null || ['project', 'process', 'persona', 'event'].includes(type)),
+        field('/workspace', txt('工作区', 'Workspace'), workspace, setWorkspace),
+        field('/projectId', txt('项目 ID（工作区有多重绑定时）', 'Project ID (for workspaces with multiple bindings)'), projectId, setProjectId),
+        field('/record/key', txt('稳定键', 'Stable key'), key, setKey, { disabled: existing != null }),
+        field('/record/summary', txt('摘要', 'Summary'), summary, setSummary),
+        ...Object.entries(def.properties).map(([name, definition]) => {
+          const property = readDef(definition)
+          const id = '/record/payload/' + name
+          const value = fields[name] ?? ''
+          const saveField = (next) => setFields({ ...fields, [name]: next })
+          const title = label(name === 'event' ? 'eventName' : name)
+          return property.enum ? select(id, title, value, saveField, ['', ...property.enum]) :
+            field(id, title, Array.isArray(value) ? value.join('\n') : value, saveField,
+              { multiline: property.type === 'array' || ['observation', 'opinion', 'problem', 'cause', 'solution', 'prevention'].includes(name),
+                disabled: name === 'parentKey' && (parent != null || existing != null) })
+        }),
+        !note ? field('/ttlDays', txt('保鲜期（天）', 'TTL (days)'), ttl, setTtl, { inputType: 'number' }) : null,
+        field('/record/evidenceRefs', txt('证据引用（每行一个）', 'Evidence references (one per line)'), refs, setRefs, { multiline: true }),
+        h('details', null,
+          h('summary', null, txt('登记人工证据', 'Record human evidence')),
+          field('/quote', txt('核验过的支持原话', 'Verified supporting quote'), quote, setQuote, { multiline: true }),
+          field('/reason', txt('核验理由', 'Verification reason'), reason, setReason),
+          h('button', { type: 'button', className: 'mp-btn', disabled: busy || !quote.trim() || !reason.trim(), onClick: attest },
+            txt('签发证据引用', 'Issue evidence reference'))),
+        h('div', { className: 'mp-toolbar' },
+          h('button', { type: 'button', className: 'mp-btn is-primary', disabled: busy, onClick: save }, txt('提交记录', 'Submit record')),
+          h('button', { type: 'button', className: 'mp-btn', onClick: onClose }, txt('关闭', 'Close'))))
+    }
+
+    const NOTEBOOK_STATUS = {
+      active: ['可用', 'Available'], candidate: ['待审核', 'Pending approval'], needsReview: ['待整理', 'Needs review'],
+      blocked: ['标识冲突', 'ID conflict'], rejected: ['已驳回', 'Rejected'], revoked: ['已撤回', 'Revoked'],
+      conflicted: ['有冲突', 'Conflicted'],
+      archived: ['已归档', 'Archived'], expired: ['已过期', 'Expired'], verified: ['证据已核验', 'Evidence verified'],
+      unknown: ['证据待核验', 'Evidence unverified'], stale: ['证据已失效', 'Evidence stale'],
+      observation: ['观察记录', 'Observation'], proposal: ['候选提案', 'Proposal'], reviewer: ['人工采纳', 'Human approved'],
+      evidence: ['有证据支持', 'Evidence supported'], user: ['用户', 'User'], agent: ['智能体', 'Agent'],
+      tool: ['工具', 'Tool'], artifact: ['产物', 'Artifact'],
+      system: ['系统', 'System'], import: ['导入', 'Imported'], legacy: ['历史记录', 'Historical record'],
+      migration: ['历史迁移', 'Migrated'], originalQuote: ['历史原话已匹配', 'Matched to a historical quote'],
+      unverifiedQuote: ['历史原话待核验', 'Historical quote unverified'],
+      project: ['缺少项目归属', 'Project missing'], location: ['缺少资料位置', 'Location missing'],
+      collision: ['记录标识重复', 'Duplicate record IDs'],
+    }
+
+    function NotebookMetadata({ item, record, lang }) {
+      const trusted = record?.verification ?? item.verification
+      const authority = record?.authority ?? item.authority
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const label = (name) => NOTEBOOK_STATUS[name]?.[lang === 'zh' ? 0 : 1]
+      const kind = record?.kind ?? item.kind ?? item.migration?.kind ?? (item.pitfall ? 'pitfall' : null)
+      const hasInsight = ['event', 'persona'].includes(kind)
+      const state = record?.state ?? (item.migration?.needsReview ? 'needsReview' : item.state)
+      const source = record === item.record?.pendingRevision && record?.actor ? record.actor
+        : item.migration ? 'migration' : item.source?.kind ?? item.sourceKind ?? (item.reviewType === 'legacy' ? 'legacy' : null)
+      const confidence = item.source?.confidence ?? item.confidence
+      const status = state === 'active' && item.status && item.status !== 'active' ? item.status : state ?? item.status
+      const historicalQuote = item.historicalQuoteVerified ?? item.migration?.origins?.some((origin) => origin.verification === 'verified')
+      const badges = [RECORD_LABELS[kind]?.[lang === 'zh' ? 0 : 1], label(status),
+        label(source) ? txt(`来源：${label(source)}`, `Source: ${label(source)}`) : null,
+        hasInsight ? label('observation') : label(authority), label(trusted),
+        source === 'migration' && historicalQuote != null ? label(historicalQuote ? 'originalQuote' : 'unverifiedQuote') : null,
+        Number.isFinite(confidence) ? txt(`来源置信度 ${Math.round(confidence * 100)}%`, `Source confidence ${Math.round(confidence * 100)}%`) : null]
+      return h('div', { className: 'mp-toolbar' },
+        [...new Set(badges.filter(Boolean))].map((value) => h('span', { key: value, className: 'mp-chip' }, value)))
+    }
+
+    function isPitfallNote(item) {
+      return item?.pitfall != null || item?.notebook === 'pitfall' || item?.migration?.category === 'pitfall'
+    }
+
+    function NotebookDetails({ item, record, lang, onOpen }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const pending = record != null && record === item.record?.pendingRevision
+      const evidence = pending ? item.pendingEvidence : item.evidence
+      const quote = pending ? record.quote : item.source?.quote
+      const sessionId = pending ? record.sessionId : item.source?.sessionId
+      const recheckLabels = {
+        verified: txt('已重新核对来源', 'Source rechecked'),
+        missing: txt('原始来源缺失', 'Original source missing'),
+        changed: txt('原始来源已变化', 'Original source changed'),
+        unavailable: txt('暂时无法复核来源', 'Source recheck unavailable'),
+      }
+      const payload = record?.payload ?? (isPitfallNote(item) && item.pitfallStructured !== true
+        ? {} : item.pitfall ?? item.migration?.payload ?? {})
+      const location = [record?.projectId ?? item.migration?.projectId, item.workspace].filter(Boolean)
+      const locations = [...new Map(location.map((value) => [value.replaceAll('\\', '/'), value])).values()]
+      const assetStatus = {
+        verified: txt('资料指纹已核对', 'Asset fingerprint verified'),
+        stale: txt('资料指纹已变化', 'Asset fingerprint changed'),
+        missing: txt('找不到资料', 'Asset missing'),
+        unknown: txt('资料位置或版本待核验', 'Asset location or version unverified'),
+      }[item.asset?.status]
+      const fields = Object.entries(payload).flatMap(([key, value]) => {
+        if (value == null || value === '' || (Array.isArray(value) && value.length === 0) || key === 'parentKey') return []
+        const label = RECORD_LABELS[key === 'event' ? 'eventName' : key]?.[lang === 'zh' ? 0 : 1]
+        if (!label) return []
+        const content = Array.isArray(value)
+          ? h(key === 'steps' ? 'ol' : 'ul', null, value.map((entry, index) => h('li', { key: index }, String(entry))))
+          : key === 'status' ? RECORD_LABELS[value]?.[lang === 'zh' ? 0 : 1] ?? String(value) : String(value)
+        return [h('dt', { key }, label), h('dd', { key: key + '-value' }, content)]
+      })
+      const refs = [...new Set([...(item.refs ?? []), item.migration?.detailOf].filter((ref) => ref && ref !== item.id))]
+      return h(React.Fragment, null,
+        h('h3', { className: 'mp-title' }, record?.summary ?? item.title),
+        h(NotebookMetadata, { item, record, lang }),
+        locations.length > 0 ? h('div', { className: 'mp-sub' }, locations.join(' · ')) : null,
+        fields.length > 0 ? h('dl', { className: 'mp-note-fields' }, fields) : null,
+        !record && fields.length === 0 ? h('p', { className: 'mp-note-content' }, item.content) : null,
+        !record && fields.length > 0 ? h('details', null, h('summary', null, txt('原笔记', 'Original note')),
+          h('p', { className: 'mp-note-content' }, item.content)) : null,
+        item.asset ? h('div', { className: 'mp-sub' }, [assetStatus, item.asset.fingerprint, item.asset.checkedAt].filter(Boolean).join(' · ')) : null,
+        item.legacyReview ? h(LegacyReviewHints, { hint: item.legacyReview, lang }) : null,
+        refs.length > 0 ? h('div', { className: 'mp-toolbar' },
+          h('span', null, txt('关联笔记', 'Linked notes')),
+          refs.map((ref) => h('button', { key: ref, type: 'button', className: 'mp-note-link', onClick: () => onOpen(ref) }, ref))) : null,
+        h('details', null, h('summary', null, txt('来源与修订', 'Source and revisions')),
+          h('p', { className: 'mp-sub' }, [item.id, record?.revision != null ? `r${record.revision}` : null].filter(Boolean).join(' · ')),
+          sessionId ? h('p', { className: 'mp-sub' }, txt(`会话 ${sessionId}`, `Session ${sessionId}`)) : null,
+          quote ? h(React.Fragment, null, h('div', { className: 'mp-sub' }, txt('保存的原话', 'Saved excerpt')),
+            h('blockquote', { className: 'mp-note-content' }, quote)) : null,
+          item.migration?.origins?.length ? h('ul', null, item.migration.origins.map((origin, index) => h('li', { key: index },
+            [origin.id, origin.sessionId, origin.seq != null ? txt(`事件 ${origin.seq}`, `Event ${origin.seq}`) : null,
+              origin.verification === 'verified' ? txt('历史原话已匹配', 'Matched to a historical quote') : txt('历史原话待核验', 'Historical quote unverified')]
+              .filter(Boolean).join(' · ')))) : null,
+          evidence?.evidence?.length ? h('ul', null, evidence.evidence.map((entry) => h('li', { key: entry.ref },
+            h('span', { className: 'mp-sub' }, [NOTEBOOK_STATUS[entry.role]?.[lang === 'zh' ? 0 : 1],
+              recheckLabels[entry.recheck], entry.at, entry.ref].filter(Boolean).join(' · ')),
+            entry.quote && entry.quote !== quote ? h(React.Fragment, null,
+              entry.recheck !== 'verified' ? h('div', { className: 'mp-sub' }, txt('保存的摘录', 'Saved excerpt')) : null,
+              h('blockquote', { className: 'mp-note-content' }, entry.quote)) : null))) : null,
+          evidence?.missingEvidence?.length ? h('p', { className: 'mp-sub' },
+            txt('部分证据引用无法读取', 'Some evidence references are unavailable')) : null,
+          item.record?.history?.length ? h('details', null, h('summary', null, txt('修订历史', 'Revision history')),
+            h('pre', { className: 'mp-note-content' }, JSON.stringify(item.record.history, null, 2))) : null))
+    }
+
+    function NotebookReviewNeeds({ item, lang, compact = false }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      return h(React.Fragment, null,
+        item.collision?.rows ? h('div', { className: 'mp-sub' }, txt(
+          `${item.collision.rows} 条记录使用同一 ID`, `${item.collision.rows} rows share this ID`)) : null,
+        item.missing?.length ? h('div', { className: 'mp-sub' }, item.missing.map((field) => field === 'evidence'
+          ? txt('缺少核验证据', 'Verified evidence missing') : NOTEBOOK_STATUS[field]?.[lang === 'zh' ? 0 : 1])
+          .filter(Boolean).join(' · ')) : null,
+        h(LegacyReviewHints, { hint: item, lang, compact }))
+    }
+
+    function NotebookList({ api, lang, view, parentId, version, onOpen, action, selected, onSelect, visible = true }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [keyword, setKeyword] = useState('')
+      const [offset, setOffset] = useState(0)
+      const [result, setResult] = useState(null)
+      const size = 20
+      const signature = JSON.stringify([view, parentId, keyword, offset, version])
+      const current = result?.signature === signature ? result : null
+      useEffect(() => {
+        if (!visible) return
+        let alive = true
+        api('notes.index', { notebook: view, parentId, includeArchived: true, excludeReview: true, keyword, offset, limit: size })
+          .then((value) => {
+            if (!alive) return
+            if (offset !== 0 && offset >= value.total) {
+              setOffset(Math.max(0, Math.floor((value.total - 1) / size) * size))
+            } else {
+              setResult({ ...value, signature })
+            }
+          })
+          .catch((error) => { if (alive) setResult({ signature, error: error.message }) })
+        return () => { alive = false }
+      }, [api, view, parentId, keyword, offset, signature, visible])
+      if (!visible) return null
+      const total = current?.total ?? 0
+      return h('section', { className: 'mp-panel', 'aria-label': parentId ? txt('项目记录', 'Project entries') : undefined },
+        h('div', { className: 'mp-toolbar' },
+          h('input', { className: 'mp-input is-grow', value: keyword,
+            'aria-label': txt('查找记事', 'Find notes'), placeholder: txt('查找记事', 'Find notes'),
+            onChange: (event) => { setKeyword(event.target.value); setOffset(0) } }), action),
+        current?.error ? h('p', { role: 'alert' }, current.error) : null,
+        current == null ? h('p', { role: 'status', className: 'mp-sub' }, txt('正在读取记录…', 'Loading entries…')) : null,
+        current && !current.error && total === 0 ? h('div', { className: 'mp-empty' }, txt('没有匹配的记录。', 'No matching entries.')) : null,
+        total > 0 ? h('ul', { className: 'mp-note-list' }, (current.items ?? []).map((item) => {
+          const id = item.id ?? item.itemId
+          const canOpen = item.state !== 'blocked'
+          const record = item.record?.pendingRevision ?? item.record
+          const title = record?.summary ?? item.title
+          const selectable = onSelect && item.reviewType === 'record' && record?.state === 'candidate'
+            && typeof record.scopeId === 'string' && record.scopeId !== '' && Number.isSafeInteger(record.revision)
+          const checked = selectable && selected.some((entry) => entry.id === id && entry.expectedRevision === record.revision
+            && entry.scopeId === record.scopeId)
+          return h('li', { key: id },
+            h('div', { className: 'mp-toolbar' },
+              selectable ? h('input', { type: 'checkbox', checked,
+                disabled: !checked && selected.length >= 50 && !selected.some((entry) => entry.id === id),
+                'aria-label': txt(`选择 ${title}`, `Select ${title}`),
+                onChange: (event) => onSelect({ id, title, expectedRevision: record.revision, scopeId: record.scopeId, kind: record.kind },
+                  event.target.checked) }) : null,
+              canOpen ? h('button', { type: 'button', className: 'mp-note-link', onClick: () => onOpen(id, item) }, title) : h('strong', null, title)),
+            h(NotebookMetadata, { item, record, lang }),
+            item.projectId ? h('div', { className: 'mp-sub' }, item.projectId) : null,
+            view === 'review' ? h(NotebookReviewNeeds, { item, lang, compact: true }) : null)
+        })) : null,
+        total > size ? h('div', { className: 'mp-toolbar' },
+          h('button', { type: 'button', className: 'mp-btn', onClick: () => setOffset(offset - size), disabled: offset === 0 },
+            txt('上一页', 'Previous')),
+          h('span', { className: 'mp-sub', role: 'status' }, `${offset + 1}–${Math.min(offset + size, total)} / ${total}`),
+          h('button', { type: 'button', className: 'mp-btn', onClick: () => setOffset(offset + size), disabled: offset + size >= total },
+            txt('下一页', 'Next'))) : null)
+    }
+
+    function ReviewBatchPanel({ active, api, lang, selected, onSelect, onClear, onCompleted, storageIdentity }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [reason, setReason] = useState('')
+      const key = 'dsh-memory-plugin.review-batch:' + storageIdentity
+      const [journal, setJournal] = useState(() => {
+        try {
+          const saved = JSON.parse(window.sessionStorage?.getItem(key) ?? 'null')
+          if (typeof saved?.attempt?.batchId === 'string' && Array.isArray(saved.attempt.entries) && Array.isArray(saved.results)) return saved
+        } catch { /* storage unavailable */ }
+        return null
+      })
+      const [busy, setBusy] = useState(false)
+      const attempt = journal?.attempt
+      const results = journal?.results ?? []
+      const uncertain = journal?.awaiting === true
+      const skills = selected.filter((entry) => entry.kind === 'skill')
+      const cannotRetry = ['REVISION_CONFLICT', 'SCOPE_MISMATCH', 'IDEMPOTENCY_CONFLICT', 'SCHEMA_INVALID', 'NOT_FOUND']
+      const retry = attempt?.entries.filter(({ id }) => {
+        const result = results.find((row) => row.itemId === id)
+        return result?.outcome === 'failed' && !cannotRetry.includes(result.errors?.[0]?.code)
+      }) ?? []
+
+      function remember(value) {
+        setJournal(value)
+        try {
+          if (value) window.sessionStorage?.setItem(key, JSON.stringify(value))
+          else window.sessionStorage?.removeItem(key)
+        } catch { /* storage unavailable */ }
+      }
+      async function submit(request, original) {
+        const waiting = { ...original, awaiting: true, error: '' }
+        remember(waiting)
+        setBusy(true)
+        try {
+          const response = await api('records.review.batch', request)
+          const combined = new Map(waiting.results.map((entry) => [entry.itemId, entry]))
+          for (const entry of response.results) combined.set(entry.itemId, entry)
+          remember({ ...waiting, results: [...combined.values()], awaiting: false, auditWarning: response.auditWarning })
+          onCompleted(response.results)
+        } catch (failure) {
+          remember({ ...waiting, error: failure.message })
+        } finally {
+          setBusy(false)
+        }
+      }
+      function begin(action) {
+        const request = {
+          batchId: globalThis.crypto?.randomUUID?.() ?? `review-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          action, reason: reason.trim(),
+          entries: selected.map(({ id, scopeId, expectedRevision, checksPassed }) => ({ id, scopeId, expectedRevision, checksPassed })),
+        }
+        submit(request, { attempt: { ...request, titles: Object.fromEntries(selected.map((entry) => [entry.id, entry.title])) }, results: [] })
+      }
+      function resend(onlyFailed) {
+        const { titles: _titles, ...request } = attempt
+        submit({ ...request, entries: onlyFailed ? retry : request.entries }, journal)
+      }
+      if (!active || (selected.length === 0 && !attempt)) return null
+      const button = (label, run, disabled) => h('button', { type: 'button', className: 'mp-btn', onClick: run, disabled }, label)
+      return h('section', { className: 'mp-card mp-panel', 'aria-label': txt('批量审核', 'Batch review') },
+        selected.length > 0 ? h(React.Fragment, null,
+          h('strong', null, txt(`批量审核 · 已选 ${selected.length} 条`, `Batch review · ${selected.length} selected`)),
+          h('label', { className: 'mp-field' }, txt('批量审核理由', 'Batch review reason'),
+            h('input', { className: 'mp-input', value: reason, disabled: busy, maxLength: 2000,
+              onChange: (event) => setReason(event.target.value) })),
+          skills.map((entry) => h('label', { key: entry.id }, h('input', { type: 'checkbox', checked: entry.checksPassed === true,
+            disabled: busy, onChange: (event) => onSelect({ ...entry, checksPassed: event.target.checked }, true) }),
+          txt(`验收项已通过 · ${entry.title}`, `Acceptance checks passed · ${entry.title}`))),
+          h('div', { className: 'mp-toolbar' },
+            button(txt('批量采纳', 'Adopt selected'), () => begin('adopt'), busy || uncertain || !reason.trim() || skills.some((entry) => !entry.checksPassed)),
+            button(txt('批量驳回', 'Reject selected'), () => begin('reject'), busy || uncertain || !reason.trim()),
+            button(txt('清空选择', 'Clear selection'), onClear, busy))) : null,
+        attempt ? h('div', { className: 'mp-panel' },
+          h('span', { className: 'mp-sub' }, txt(`批次 ${attempt.batchId}`, `Batch ${attempt.batchId}`)),
+          busy ? h('span', { role: 'status' }, txt('正在审核…', 'Reviewing…')) : null,
+          !busy && uncertain ? h('div', { role: 'alert' }, journal.error || txt('批次结果待确认', 'Batch result pending confirmation')) : null,
+          journal.auditWarning ? h('div', { role: 'alert' }, txt('部分失败项的审计未能保存。', 'The audit log could not save some failed entries.')) : null,
+          results.length > 0 ? h('ul', { className: 'mp-note-list', 'aria-label': txt('逐项审核结果', 'Review outcomes') },
+            results.map((entry) => {
+              const failure = entry.errors?.[0]
+              const expectedRevision = attempt.entries.find(({ id }) => id === entry.itemId)?.expectedRevision
+              return h('li', { key: entry.itemId }, h('strong', null, attempt.titles[entry.itemId] ?? entry.itemId),
+                h('div', { className: 'mp-sub' }, failure ? `${failure.code} · ${failure.message} · ${txt('预期', 'Expected')} r${expectedRevision}`
+                  : [NOTEBOOK_STATUS[entry.state]?.[lang === 'zh' ? 0 : 1] ?? entry.state,
+                    entry.outcome === 'replayed' ? txt('已确认先前结果', 'Previous result confirmed') : null,
+                    `r${entry.revision}`].filter(Boolean).join(' · ')))
+            })) : null,
+          h('div', { className: 'mp-toolbar' },
+            uncertain ? button(txt('重新发送同一批次', 'Resend same batch'), () => resend(false), busy) : null,
+            !uncertain && retry.length > 0 ? button(txt('重试失败项', 'Retry failed entries'), () => resend(true), busy) : null,
+            button(txt('清除批次结果', 'Clear batch results'), () => remember(null), busy))) : null)
+    }
+
+    function StructuredNotebooks({ api, lang, views, initialView, storageIdentity = '', loadNavigation,
+      saveNavigation, onAccessLost, notify, onChanged }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [view, setView] = useState(initialView ?? views[0]?.id ?? 'project')
+      const [trail, setTrail] = useState([])
+      const [reviewEntry, setReviewEntry] = useState(null)
+      const [detail, setDetail] = useState(null)
+      const [schema, setSchema] = useState(null)
+      const [form, setForm] = useState(null)
+      const [reason, setReason] = useState('')
+      const [checks, setChecks] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [version, setVersion] = useState(0)
+      const [selected, setSelected] = useState([])
+      const navigationEpoch = useRef(0)
+      const restoredProject = useRef(null)
+      const lastCheckpoint = useRef(null)
+      const viewIds = views.map(({ id: key }) => key).join(',')
+      const remember = useCallback((category, projectId) => {
+        if (!storageIdentity || !saveNavigation) return
+        const signature = JSON.stringify([category, projectId ?? null])
+        if (lastCheckpoint.current === signature) return
+        lastCheckpoint.current = signature
+        saveNavigation({ storageIdentity, view: category, ...(projectId && { projectId }) })
+          .then(({ saved }) => {
+            if (!saved && lastCheckpoint.current === signature) lastCheckpoint.current = null
+          })
+          .catch((error) => {
+            if (lastCheckpoint.current !== signature) return
+            lastCheckpoint.current = null
+            if (accessDenied(error)) onAccessLost?.(error)
+          })
+      }, [storageIdentity, saveNavigation, onAccessLost])
+      const id = trail.at(-1)
+      const current = detail?.item?.id === id ? detail?.item ?? null : null
+      const record = current?.record?.pendingRevision ?? current?.record
+      const home = view !== 'review' && (detail?.projectHome || (record?.kind === 'project' && record.state === 'active')) ? current : null
+      useEffect(() => {
+        if (initialView || !storageIdentity || !loadNavigation || navigationEpoch.current !== 0) return
+        let alive = true
+        loadNavigation(storageIdentity).then((saved) => {
+          if (!alive || navigationEpoch.current !== 0 || !saved || ![...viewIds.split(','), 'review'].includes(saved.view)) return
+          setView(saved.view)
+          const projectId = saved.view === 'project' ? saved.projectId : undefined
+          lastCheckpoint.current = JSON.stringify([saved.view, projectId ?? null])
+          if (projectId) {
+            restoredProject.current = projectId
+            setTrail([projectId])
+          }
+        }).catch((error) => {
+          if (alive && navigationEpoch.current === 0 && accessDenied(error)) onAccessLost?.(error)
+        })
+        return () => { alive = false }
+      }, [initialView, storageIdentity, loadNavigation, onAccessLost, viewIds])
+      useEffect(() => {
+        if (!id) return
+        let alive = true
+        const epoch = navigationEpoch.current
+        const restored = restoredProject.current === id
+        api('items.get', { id }).then(({ item, projectHome }) => {
+          if (!alive || epoch !== navigationEpoch.current) return
+          const validHome = item?.id === id && projectHome === true
+          if (restored && !validHome) {
+            restoredProject.current = null
+            setTrail([])
+            remember(view)
+            return
+          }
+          if (view === 'project' && validHome) remember(view, id)
+          setDetail({ item, projectHome: validHome })
+        }).catch((error) => {
+          if (!alive || epoch !== navigationEpoch.current) return
+          if (accessDenied(error)) {
+            setDetail(null)
+            setTrail([])
+            onAccessLost?.(error)
+            return
+          }
+          if (restored && ['NOT_FOUND', 'SCOPE_MISMATCH'].includes(error.code)) remember(view)
+          else notify(error.message, 'error')
+          restoredProject.current = null
+          setTrail((previous) => previous.slice(0, -1))
+        })
+        return () => { alive = false }
+      }, [api, id, notify, version, view, remember, onAccessLost])
+      useEffect(() => {
+        let alive = true
+        api('records.form').then((value) => { if (alive) setSchema(value) })
+          .catch((error) => { if (alive) notify(error.message, 'error') })
+        return () => { alive = false }
+      }, [api, notify])
+      const selectTrail = (next) => {
+        navigationEpoch.current += 1
+        restoredProject.current = null
+        setTrail(next)
+        if (next.at(-1) !== id) setDetail(null)
+        setReviewEntry(null)
+        setForm(null)
+        setReason('')
+        setChecks(false)
+      }
+      const open = (itemId, entry) => {
+        const index = trail.indexOf(itemId)
+        selectTrail(index < 0 ? [...trail, itemId] : trail.slice(0, index + 1))
+        if (entry?.reviewType === 'legacy') setReviewEntry(entry)
+      }
+      function selectCandidate(entry, checked) {
+        setSelected((previous) => {
+          if (!checked) return previous.filter((value) => value.id !== entry.id)
+          if (!previous.some((value) => value.id === entry.id)) return [...previous, entry]
+          return previous.map((value) => value.id === entry.id ? entry : value)
+        })
+      }
+      function batchCompleted(results) {
+        const handled = new Set(results.map((entry) => entry.itemId))
+        setSelected((previous) => previous.filter((entry) => !handled.has(entry.id)))
+        setVersion((previous) => previous + 1)
+        void onChanged()
+      }
+      async function review(action) {
+        setBusy(true)
+        try {
+          await api('records.review', { id, action, reason, checksPassed: checks, expectedRevision: record.revision })
+          if (view === 'review') selectTrail([])
+          else setReason('')
+          setVersion((previous) => previous + 1)
+          await onChanged()
+        } catch (error) { notify(error.message, 'error') } finally { setBusy(false) }
+      }
+      async function saved(itemId, state) {
+        if (state === 'candidate' && view !== 'review') {
+          setView('review')
+          selectTrail([itemId])
+          remember('review')
+        } else if (itemId !== id) open(itemId)
+        else setForm(null)
+        setVersion((previous) => previous + 1)
+        notify(state === 'candidate' ? txt('已提交审核', 'Submitted for review') : txt('已保存', 'Saved'))
+        await onChanged()
+      }
+      const button = (label, onClick, disabled = false) => h('button', { type: 'button', className: 'mp-btn', onClick, disabled }, label)
+      const sessionScoped = record?.scope === 'session'
+      const isPitfall = isPitfallNote(current)
+      const rawPitfall = isPitfall && !record && current.pitfallStructured !== true
+      const editable = current && !sessionScoped && !current.layerImmutable && !current.fixed && !current.consolidated && current.source?.orchestra == null
+        && !current.id.startsWith('orch_') && !current.id.startsWith('template:')
+      const convertible = editable && current.type === 'note' && !current.pinned && view === 'review'
+      const canReview = record != null && (record.state === 'candidate' || (record.authority !== 'observation'
+        && (record.state === 'active' || current.record?.history?.some((entry) => entry.state === 'active' && entry.itemStatus === 'active'))))
+      const reviewActions = record?.state === 'candidate' ? [['adopt', txt('采纳', 'Adopt')], ['reject', txt('驳回', 'Reject')]]
+        : [record?.state === 'active' && ['revoke', txt('撤回', 'Revoke')],
+          current?.record?.history?.some((entry) => entry.state === 'active' && entry.itemStatus === 'active')
+            && ['rollback', txt('回滚', 'Roll back')]].filter(Boolean)
+      const startForm = (value) => {
+        navigationEpoch.current += 1
+        setForm(value)
+      }
+      const create = (kind, parent) => startForm({ kind, parent })
+      return h('section', { className: 'mp-panel', 'aria-label': txt('记事本目录', 'Notebook catalog') },
+        h('nav', { className: 'mp-tabs', 'aria-label': txt('记事本分类', 'Notebook categories') },
+          [...views, { id: 'review', name: { zh: '待审核与整理', en: 'Review and organize' } }].map((entry) => h('button', {
+            key: entry.id, type: 'button', className: `mp-tab${view === entry.id ? ' is-active' : ''}`,
+            'aria-pressed': view === entry.id,
+            onClick: () => { setView(entry.id); selectTrail([]); remember(entry.id) },
+          }, entry.name[lang] ?? entry.name.en))),
+        h(ReviewBatchPanel, { key: storageIdentity, storageIdentity, active: view === 'review', api, lang, selected,
+          onSelect: selectCandidate, onClear: () => setSelected([]), onCompleted: batchCompleted }),
+        h(NotebookList, { key: view, api, lang, view, version, onOpen: open, visible: id == null && form == null,
+          selected, onSelect: view === 'review' ? selectCandidate : undefined,
+          action: view === 'review' ? null : view === 'reference'
+            ? button(txt('新建参考笔记', 'New reference note'), () => startForm({ mode: 'reference' }))
+            : view === 'pitfall' ? button(txt('记录新踩坑', 'Record pitfall'), () => startForm({ mode: 'pitfall' }))
+              : button(txt('新建记录', 'New record'), () => create(view), schema?.$defs?.[view] == null) }),
+        id && !current ? h('p', { role: 'status', className: 'mp-sub' }, txt('正在读取记录…', 'Loading entry…')) : null,
+        current ? h('article', { className: 'mp-card mp-panel mp-notebook-detail' },
+          h('div', { className: 'mp-toolbar' },
+            record?.parentItemId ? button(txt('返回父项目', 'Back to project'), () => open(record.parentItemId)) : null,
+            button(trail.length > 1 ? txt('返回上条记录', 'Back to previous entry') : txt('返回列表', 'Back to list'),
+              () => { selectTrail(trail.slice(0, -1)); if (trail.length === 1) remember(view) }),
+            editable ? button(rawPitfall ? txt('编辑原文', 'Edit original text') : txt('编辑记录', 'Edit record'),
+              () => setForm(record ? { source: current, kind: record.kind }
+                : isPitfall && !rawPitfall ? { mode: 'pitfall', source: current } : { mode: 'legacy' }),
+              record != null && schema == null) : null,
+            convertible ? button(txt('整理为结构化记录', 'Convert to structured record'),
+              () => setForm({ source: current, kind: isPitfall ? 'pitfall' : current.notebook === 'asset' ? 'asset' : 'event' }), schema == null) : null),
+          h(NotebookDetails, { item: reviewEntry?.id === id && !record
+            ? { ...current, state: reviewEntry.state, reviewType: 'legacy' } : current, record, lang, onOpen: open }),
+          sessionScoped ? h('p', { className: 'mp-sub' }, txt('会话记录可在原会话中更新。', 'This record can be updated in its original conversation.')) : null,
+          reviewEntry?.id === id && !record ? h(NotebookReviewNeeds, { item: current.legacyReview
+            ? { missing: reviewEntry.missing } : reviewEntry, lang }) : null,
+          canReview ? h('div', { className: 'mp-toolbar' },
+            h('input', { className: 'mp-input', value: reason, 'aria-label': txt('审核理由', 'Review reason'),
+              placeholder: txt('审核理由', 'Review reason'), onChange: (event) => setReason(event.target.value) }),
+            record.kind === 'skill' && record.state === 'candidate'
+              ? h('label', null, h('input', { type: 'checkbox', checked: checks, onChange: (event) => setChecks(event.target.checked) }),
+                txt('验收项已通过', 'Acceptance checks passed')) : null,
+            reviewActions.map(([action, label]) => h('span', { key: action },
+              button(label, () => review(action), busy || !reason.trim() || (action === 'adopt' && record.kind === 'skill' && !checks))))) : null) : null,
+        form?.kind && schema ? h(RecordForm, { ...form, api, lang, schema, onClose: () => setForm(null), onSaved: saved }) : null,
+        form?.mode === 'reference' || (form?.mode === 'legacy' && current)
+          ? h(PlainNoteForm, { item: current, api, lang, notify, onClose: () => setForm(null), onSaved: saved }) : null,
+        form?.mode === 'pitfall' ? h(PitfallForm, { item: form.source, api, lang, notify, onClose: () => setForm(null), onSaved: saved }) : null,
+        home && !form ? h('div', { className: 'mp-card mp-panel' },
+          h('div', { className: 'mp-card-title' }, txt('项目记录', 'Project entries')),
+          h(NotebookList, { key: home.id, api, lang, view: 'project', parentId: home.id, version, onOpen: open,
+            action: record?.kind === 'project' ? button(txt('添加过程笔记', 'Add process note'), () => create('process', home),
+              schema == null || home.status !== 'active' || record.payload?.status === 'archived') : null })) : null)
+    }
+
+    function PlainNoteForm({ item, api, lang, notify, onClose, onSaved }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [title, setTitle] = useState(item?.title ?? '')
+      const [content, setContent] = useState(item?.content ?? '')
+      const [busy, setBusy] = useState(false)
+      async function save() {
+        setBusy(true)
+        try {
+          const patch = { ...(title !== item?.title && { title }), ...(content !== item?.content && { content }) }
+          const response = item ? await api('items.update', { id: item.id, patch })
+            : await api('items.create', { type: 'note', notebook: 'reference', title, content })
+          await onSaved(item?.id ?? response.item.duplicateOf ?? response.item.id)
+        } catch (error) { notify(error.message, 'error') } finally { setBusy(false) }
+      }
+      return h('div', { className: 'mp-card mp-panel' },
+        h('h3', { className: 'mp-card-title' }, item ? txt('编辑原笔记', 'Edit original note') : txt('新建参考笔记', 'New reference note')),
+        h('label', { className: 'mp-field' }, txt('标题', 'Title'),
+          h('input', { className: 'mp-input', value: title, onChange: (event) => setTitle(event.target.value) })),
+        h('label', { className: 'mp-field' }, txt('正文', 'Content'),
+          h('textarea', { className: 'mp-textarea', 'aria-label': txt('正文', 'Content'),
+            value: content, onChange: (event) => setContent(event.target.value) })),
+        h('div', { className: 'mp-toolbar' },
+          h('button', { type: 'button', className: 'mp-btn is-primary', onClick: save, disabled: busy || !content.trim() }, txt('保存', 'Save')),
+          h('button', { type: 'button', className: 'mp-btn', onClick: onClose }, txt('关闭', 'Close'))))
     }
 
     // -------------------------------------------------------- 记忆 / 记事 ----
@@ -937,6 +1652,7 @@ window.__ModuleLoader__.load({
         try {
           const params = {
             type: kind,
+            excludeCatalog: !isNote,
             layer: layer === '' ? undefined : layer,
             status,
             sort,
@@ -1696,7 +2412,7 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------ 审计页 ----
 
-    function AuditPanel({ api, lang, boot, notify, onChanged }) {
+    function AuditPanel({ api, lang, boot, notify, onChanged, onOpenNotebookReview }) {
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
       const [stats, setStats] = useState(boot.hook?.stats ?? null)
       const [runs, setRuns] = useState(boot.hook?.runs ?? [])
@@ -1756,9 +2472,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const pendingRuns = runs.filter((run) => run.enforced === true
+      const awaitingDecision = runs.filter((run) => run.enforced === true
         && !run.decision
         && (run.status === 'needs_user' || run.status === 'rejected'))
+      const pendingRuns = awaitingDecision.filter((run) => run.structured !== true)
+      const hasNotebookCandidates = awaitingDecision.some((run) => run.structured === true)
       const statusLabel = (status) => ({
         running: txt('判断中', 'running'),
         approved: txt('已通过', 'approved'),
@@ -1852,6 +2570,9 @@ window.__ModuleLoader__.load({
             `Threshold ${Math.round((stats?.minConfidence ?? hook.minConfidence ?? 0.7) * 100)}%; enforcement ${stats?.enforce === false ? 'off (shadow)' : 'on'}. Pending and blocked candidates are written only after approval.`))),
         h('div', { className: 'mp-card' },
           h('div', { className: 'mp-card-title' }, `${txt('候选队列', 'Candidate queue')} ${pendingRuns.length}`),
+          hasNotebookCandidates && onOpenNotebookReview ? h('button', {
+            type: 'button', className: 'mp-note-link', onClick: onOpenNotebookReview,
+          }, txt('前往记事本审核结构化候选', 'Review structured candidates in Notebooks')) : null,
           pendingRuns.length === 0
             ? h('div', { className: 'mp-empty' }, txt('没有待人工确认的候选。', 'No candidates waiting for review.'))
             : h('div', { className: 'mp-list-plain' }, pendingRuns.map((run) => h('div', {
@@ -2104,122 +2825,48 @@ window.__ModuleLoader__.load({
 
     // -------------------------------------------------------- 踩坑 / 变更 ----
 
-    function PitfallPanel({ api, lang, notify, onChanged }) {
-      const txt = (zh, en) => (lang === 'zh' ? zh : en)
-      const [query, setQuery] = useState('')
-      const [items, setItems] = useState([])
-      const [advice, setAdvice] = useState('')
-      const [loading, setLoading] = useState(false)
-      const [showForm, setShowForm] = useState(false)
-      const [form, setForm] = useState({ title: '', problem: '', cause: '', solution: '', prevention: '' })
-
-      const load = useCallback(async () => {
-        setLoading(true)
+    function PitfallForm({ item, api, lang, notify, onClose, onSaved }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [form, setForm] = useState({
+        title: item?.title ?? '',
+        problem: item?.pitfall?.problem ?? '',
+        cause: item?.pitfall?.cause ?? '',
+        solution: item?.pitfall?.solution ?? '',
+        prevention: item?.pitfall?.prevention ?? '',
+      })
+      const [workspace, setWorkspace] = useState('')
+      const [busy, setBusy] = useState(false)
+      const fields = [
+        ['title', txt('标题（可选）', 'Title (optional)')],
+        ['problem', txt('现象或报错', 'Symptom or error')],
+        ['cause', txt('根因', 'Root cause')],
+        ['solution', txt('解决办法', 'Solution')],
+        ['prevention', txt('预防措施', 'Prevention')],
+      ]
+      async function save() {
+        setBusy(true)
         try {
-          const value = await api('pitfalls.list', { query, limit: 200 })
-          setItems(value.items ?? [])
-          setAdvice('')
-        } catch (error) {
-          notify(error.message, 'error')
-        } finally {
-          setLoading(false)
-        }
-      }, [api, query, notify])
-
-      useEffect(() => {
-        load()
-      }, [])
-
-      function field(key, value) {
-        setForm((current) => ({ ...current, [key]: value }))
+          const result = item
+            ? await api('pitfalls.update', { id: item.id, expectedVersion: item.version, ...form })
+            : await api('pitfalls.record', { ...form, layer: 'L4', ...(workspace.trim() && { workspace: workspace.trim() }) })
+          await onSaved(item?.id ?? result.duplicateOf ?? result.item?.id ?? result.itemId)
+        } catch (error) { notify(error.message, 'error') } finally { setBusy(false) }
       }
-
-      async function record() {
-        if (form.problem.trim() === '' || form.solution.trim() === '') {
-          notify(txt('至少填写现象和解决办法', 'Problem and solution are required'), 'error')
-          return
-        }
-        setLoading(true)
-        try {
-          await api('pitfalls.record', { ...form, layer: 'L4' })
-          notify(txt('已记录踩坑笔记', 'Pitfall recorded'))
-          setForm({ title: '', problem: '', cause: '', solution: '', prevention: '' })
-          setShowForm(false)
-          await load()
-          await onChanged()
-        } catch (error) {
-          notify(error.message, 'error')
-        } finally {
-          setLoading(false)
-        }
-      }
-
-      async function check() {
-        if (query.trim() === '') return
-        setLoading(true)
-        try {
-          const value = await api('pitfalls.check', { query, limit: 8 })
-          setItems(value.items ?? [])
-          setAdvice(value.advice ?? '')
-        } catch (error) {
-          notify(error.message, 'error')
-        } finally {
-          setLoading(false)
-        }
-      }
-
-      return h('div', { className: 'mp-panel' },
-        h('div', { className: 'mp-card' },
-          h('div', { className: 'mp-toolbar' },
-            h('input', {
-              className: 'mp-input is-grow',
-              placeholder: txt('搜索现象、错误信息或关键词…', 'Search symptoms, errors or keywords…'),
-              value: query,
-              onChange: (event) => setQuery(event.target.value),
-              onKeyDown: (event) => { if (event.key === 'Enter') check() },
-            }),
-            h('button', { type: 'button', className: 'mp-btn is-primary', disabled: loading, onClick: check },
-              txt('查找历史踩坑', 'Check pitfalls')),
-            h('button', { type: 'button', className: 'mp-btn', onClick: () => setShowForm((value) => !value) },
-              showForm ? txt('收起表单', 'Close form') : txt('记录新踩坑', 'Record pitfall'))),
-          h('div', { className: 'mp-hint' }, txt(
-            '踩坑笔记按「现象 / 根因 / 解决办法 / 预防」保存；智能体在排查问题前可用 memory_pitfall check 复用已有经验。',
-            'Pitfalls are stored as symptom / root cause / solution / prevention. Agents can call memory_pitfall check before debugging.')),
-          advice === '' ? null : h('div', { className: 'mp-hint' }, advice)),
-        showForm
-          ? h('div', { className: 'mp-card' },
-            h('div', { className: 'mp-card-title' }, txt('新增踩坑笔记', 'New pitfall')),
-            h('label', { className: 'mp-field' }, txt('标题（可选）', 'Title (optional)'),
-              h('input', { className: 'mp-input', value: form.title, onChange: (event) => field('title', event.target.value) })),
-            h('label', { className: 'mp-field' }, txt('现象 / 报错 *', 'Symptom / error *'),
-              h('textarea', { className: 'mp-textarea', rows: 3, value: form.problem, onChange: (event) => field('problem', event.target.value) })),
-            h('label', { className: 'mp-field' }, txt('根因', 'Root cause'),
-              h('textarea', { className: 'mp-textarea', rows: 2, value: form.cause, onChange: (event) => field('cause', event.target.value) })),
-            h('label', { className: 'mp-field' }, txt('解决办法 *', 'Solution *'),
-              h('textarea', { className: 'mp-textarea', rows: 3, value: form.solution, onChange: (event) => field('solution', event.target.value) })),
-            h('label', { className: 'mp-field' }, txt('如何预防', 'Prevention'),
-              h('textarea', { className: 'mp-textarea', rows: 2, value: form.prevention, onChange: (event) => field('prevention', event.target.value) })),
-            h('div', { className: 'mp-toolbar' },
-              h('button', { type: 'button', className: 'mp-btn is-primary', disabled: loading, onClick: record },
-                loading ? txt('保存中…', 'Saving…') : txt('保存踩坑笔记', 'Save pitfall')),
-              h('button', { type: 'button', className: 'mp-btn', onClick: () => setShowForm(false) }, txt('取消', 'Cancel'))))
-          : null,
-        h('div', { className: 'mp-card' },
-          h('div', { className: 'mp-card-title' }, txt(`踩坑记录 ${items.length} 条`, `${items.length} pitfalls`)),
-          items.length === 0
-            ? h('div', { className: 'mp-empty' }, txt('还没有匹配的踩坑笔记。', 'No matching pitfalls yet.'))
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              items.map((item) => h('div', { key: item.id, className: 'mp-consolidate-row' },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                  h(LayerBadge, { item }),
-                  h('strong', null, item.title),
-                  h('span', { className: 'mp-hint' }, item.updatedAt ?? '')),
-                h('div', { className: 'mp-hint' }, `${txt('现象', 'Symptom')}：${item.pitfall?.problem || String(item.content ?? '').slice(0, 400)}`),
-                h('div', { className: 'mp-hint' }, `${txt('解决办法', 'Solution')}：${item.pitfall?.solution || '—'}`),
-                item.pitfall?.cause ? h('div', { className: 'mp-hint' }, `${txt('根因', 'Cause')}：${item.pitfall.cause}`) : null,
-                item.pitfall?.prevention ? h('div', { className: 'mp-hint' }, `${txt('预防', 'Prevention')}：${item.pitfall.prevention}`) : null,
-                h('div', { className: 'mp-hint' }, `id: ${item.id}`)))))
-      )
+      return h('div', { className: 'mp-card mp-panel' },
+        h('h3', { className: 'mp-card-title' }, item ? txt('编辑踩坑笔记', 'Edit pitfall') : txt('新增踩坑笔记', 'New pitfall')),
+        !item ? h('label', { className: 'mp-field' }, txt('项目工作区（可选）', 'Project workspace (optional)'),
+          h('input', { className: 'mp-input', value: workspace, onChange: (event) => setWorkspace(event.target.value) })) : null,
+        fields.map(([key, label]) => h('label', { key, className: 'mp-field' }, label,
+          h(key === 'title' ? 'input' : 'textarea', {
+            className: key === 'title' ? 'mp-input' : 'mp-textarea',
+            'aria-label': label,
+            value: form[key], required: key === 'problem' || key === 'solution',
+            onChange: (event) => setForm({ ...form, [key]: event.target.value }),
+          }))),
+        h('div', { className: 'mp-toolbar' },
+          h('button', { type: 'button', className: 'mp-btn is-primary', disabled: busy || !form.problem.trim() || !form.solution.trim(),
+            onClick: save }, txt('保存踩坑笔记', 'Save pitfall')),
+          h('button', { type: 'button', className: 'mp-btn', onClick: onClose }, txt('取消', 'Cancel'))))
     }
 
     const DIFF_FIELD_ORDER = ['title', 'layer', 'notebook', 'tags', 'questions', 'importance', 'status', 'pinned', 'ttlDays', 'expiresAt', 'content']
@@ -2529,9 +3176,13 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(() => cloneJson(boot.settings))
       const [saving, setSaving] = useState(false)
       const [collapsed, setCollapsed] = useState({})
+      const [bindings, setBindings] = useState('[]')
+      const [verifiers, setVerifiers] = useState('[]')
 
       useEffect(() => {
         setDraft(cloneJson(boot.settings))
+        setBindings(JSON.stringify(boot.settings.enhancement?.projectBindings ?? [], null, 2))
+        setVerifiers(JSON.stringify(boot.settings.enhancement?.ruleVerifiers ?? [], null, 2))
       }, [boot.settings])
 
       const schema = boot.schema ?? []
@@ -2541,6 +3192,12 @@ window.__ModuleLoader__.load({
         try {
           const patch = cloneJson(draft)
           delete patch.storage?.__note
+          patch.enhancement ??= {}
+          patch.enhancement.projectBindings = JSON.parse(bindings)
+          patch.enhancement.ruleVerifiers = JSON.parse(verifiers)
+          if (!Array.isArray(patch.enhancement.projectBindings) || !Array.isArray(patch.enhancement.ruleVerifiers)) {
+            throw new Error(txt('项目绑定与规则验证器都需要 JSON 数组。', 'Project bindings and rule verifiers each require a JSON array.'))
+          }
           const value = await api('settings.save', { patch })
           notify(txt('设置已保存', 'Settings saved'))
           await onSaved()
@@ -2573,6 +3230,16 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'mp-btn', onClick: reset }, txt('恢复默认', 'Reset defaults')),
             h('button', { type: 'button', className: 'mp-btn is-primary', disabled: saving, onClick: save },
               saving ? txt('保存中…', 'Saving…') : txt('保存设置', 'Save settings')))),
+        h('details', null,
+          h('summary', null, txt('项目绑定与规则验证器', 'Project bindings and rule verifiers')),
+          h('label', { className: 'mp-field' },
+            h('span', null, txt('项目绑定 JSON', 'Project bindings JSON')),
+            h('textarea', { className: 'mp-textarea', rows: 5, value: bindings, onChange: (event) => setBindings(event.target.value),
+              placeholder: '[{"projectId":"project-a","profile":"default","workspaces":["/path/to/project-a"]}]' })),
+          h('label', { className: 'mp-field' },
+            h('span', null, txt('规则验证器 JSON', 'Rule verifiers JSON')),
+            h('textarea', { className: 'mp-textarea', rows: 5, value: verifiers, onChange: (event) => setVerifiers(event.target.value),
+              placeholder: '[{"itemId":"rule-id","revision":1,"version":"1","sequence":["test"]}]' }))),
         schema.map((group) => {
           const folded = collapsed[group.id] === true
           return h('div', { key: group.id, className: 'mp-card' },
@@ -3140,7 +3807,8 @@ window.__ModuleLoader__.load({
       __internals: {
         MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel,
         MaintenancePanel, FieldControl, StatusChip, createApi, apiCandidates, PANEL_ID,
-        InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallPanel, DiffPanel, DiffView,
+        InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallForm, DiffPanel, DiffView,
+        LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, ReviewBatchPanel,
       },
     }
   },

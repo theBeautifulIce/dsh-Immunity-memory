@@ -49,7 +49,7 @@ func (s *Store) syncRelatedEdgesLocked() error {
 	rows, err := s.db.Query(`SELECT m.id, m.title,
 			COALESCE(m.content, ''), COALESCE(meta.tags, '[]'), COALESCE(m.metadata, '{}')
 		FROM memories m LEFT JOIN items_meta meta ON meta.id = m.id
-		WHERE m.status IN ('active', 'conflicted')`)
+		WHERE m.status IN ('active', 'conflicted') AND m.id NOT IN (` + ambiguousIDsQuery + `)`)
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (s *Store) syncRelatedEdgesLocked() error {
 	}
 	if len(collected) < 2 {
 		// 条目被删到只剩一条时，旧的 related 边就成了指向空气的悬空关系。
-		_, err := s.db.Exec(`DELETE FROM relationships WHERE edge_type = 'related'`)
+		_, err := s.db.Exec(`DELETE FROM relationships WHERE edge_type = 'related' AND ` + uniqueRelationshipEndpoints)
 		return err
 	}
 
@@ -162,7 +162,7 @@ func (s *Store) syncRelatedEdgesLocked() error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM relationships WHERE edge_type = 'related'`); err != nil {
+	if _, err := tx.Exec(`DELETE FROM relationships WHERE edge_type = 'related' AND ` + uniqueRelationshipEndpoints); err != nil {
 		tx.Rollback()
 		return err
 	}

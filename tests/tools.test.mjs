@@ -155,19 +155,40 @@ async function test(title, run) {
 }
 
 const dispose = registerTools(fakeCtx, engine, log)
+const toolContext = { cwd: 'D:/tools-project', agent: { session: { id: 'sess-tools-1' } } }
 
-await test('注册了全部 13 个工具', () => {
+await test('注册了全部 14 个工具', () => {
   assert.deepEqual([...registered.keys()].sort(), [
-    'memory_capture', 'memory_consolidate', 'memory_diff', 'memory_forget', 'memory_get', 'memory_link',
+    'memory_capture', 'memory_consolidate', 'memory_context', 'memory_diff', 'memory_forget', 'memory_get', 'memory_link',
     'memory_notes', 'memory_pitfall', 'memory_search', 'memory_stats', 'memory_update', 'memory_usage', 'memory_write',
   ])
+})
+
+await test('读写工具的公开分类枚举兼容旧值，且旧筛选遵守宿主项目', async () => {
+  const expected = ['asset', 'daily', 'event', 'memory', 'persona', 'pitfall', 'project', 'reference', 'skill']
+  for (const name of ['memory_notes', 'memory_search', 'memory_write', 'memory_capture']) {
+    const { properties } = registered.get(name).parameters
+    const notebook = name === 'memory_capture' ? properties.notes.items.properties.notebook : properties.notebook
+    validateNode(notebook, `${name}.notebook`)
+    assert.deepEqual([...notebook.enum].sort(), expected)
+  }
+  const outside = { ...toolContext, cwd: 'D:/unrelated-tools-project' }
+  for (const [notebook, content] of [['memory', 'Cedar inventory receipt'], ['daily', 'Rain barrel maintenance']]) {
+    const result = await registered.get('memory_write').execute({ notebook, type: 'note', layer: 'L4', content }, toolContext)
+    assert.equal(result.item.notebook, notebook)
+    for (const [tool, args] of [['memory_notes', { notebook }], ['memory_search', { notebook, query: content }]]) {
+      const definition = registered.get(tool)
+      assert.ok((await definition.execute({ ...args, workspace: '*' }, toolContext)).items.some(({ id }) => id === result.item.id))
+      assert.ok((await definition.execute({ ...args, workspace: toolContext.cwd }, outside)).items.every(({ id }) => id !== result.item.id))
+    }
+  }
 })
 
 await test('memory_write 写入并渲染确认文本', async () => {
   const def = registered.get('memory_write')
   const value = await def.execute(
     { content: '工具测试：记忆插件使用 JSON 文件存储。', layer: 'L4', tags: ['测试'], ttlDays: 30 },
-    { turn: 42, agent: { session: { id: 'sess-tools-1' } } },
+    { ...toolContext, turn: 42 },
   )
   assert.equal(value.saved, true)
   assert.ok(value.item.id.startsWith('mem_'))
@@ -187,14 +208,14 @@ await test('memory_write 用实体键幂等更新并保留来源原话', async (
     key: 'tool-test-package-manager',
     quote: '以后都用 pnpm。',
     ttlDays: 30,
-  }, {})
+  }, toolContext)
   const second = await def.execute({
     content: '工具测试：项目统一使用 pnpm 10 管理依赖。',
     layer: 'L4',
     key: 'tool-test-package-manager',
     quote: '以后都用 pnpm 10。',
     ttlDays: 30,
-  }, {})
+  }, toolContext)
   assert.equal(second.item.id, first.item.id)
   assert.equal(second.item.content.includes('pnpm 10'), true)
   assert.equal(engine.getItem(first.item.id).source.quote, '以后都用 pnpm 10。')
@@ -202,7 +223,7 @@ await test('memory_write 用实体键幂等更新并保留来源原话', async (
 
 await test('memory_search 命中刚写入的记忆', async () => {
   const def = registered.get('memory_search')
-  const value = await def.execute({ query: 'JSON 文件存储' }, {})
+  const value = await def.execute({ query: 'JSON 文件存储' }, toolContext)
   assert.ok(value.total >= 1)
   const blocks = def.output.render({ query: 'JSON 文件存储' }, value)
   assert.ok(blocks[0].text.includes('命中'))
@@ -210,16 +231,19 @@ await test('memory_search 命中刚写入的记忆', async () => {
 
 await test('memory_get 返回完整正文', async () => {
   const def = registered.get('memory_get')
-  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, {})
-  const value = await def.execute({ id: found.items[0].id }, {})
+  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, toolContext)
+  const value = await def.execute({ id: found.items[0].id }, toolContext)
   assert.ok(value.item.content.length > 0)
   assert.ok(def.output.render({ id: value.item.id }, value)[0].text.includes(value.item.title))
+  await assert.rejects(def.execute({ id: 'synthetic-missing-id' }, toolContext), {
+    message: '找不到条目 synthetic-missing-id：请从当前可访问的条目中确认并完整复制 ID',
+  })
 })
 
 await test('memory_update 改标题', async () => {
   const def = registered.get('memory_update')
-  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, {})
-  const value = await def.execute({ id: found.items[0].id, importance: 9, ttlDays: 30 }, {})
+  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, toolContext)
+  const value = await def.execute({ id: found.items[0].id, importance: 9, ttlDays: 30 }, toolContext)
   assert.equal(value.item.importance, 9)
   assert.ok(def.output.render({ id: value.item.id }, value)[0].text.includes('已更新'))
 })
@@ -232,9 +256,13 @@ await test('memory_pitfall 记录后可检索并渲染解决办法', async () =>
     cause: '仍有连接没有关闭',
     solution: '先关闭存储与引擎，再重试删除临时目录',
     prevention: '测试结束统一释放 store',
-  }, {})
+  }, toolContext)
   assert.equal(recorded.item.notebook, 'pitfall')
-  const checked = await def.execute({ action: 'check', query: '数据库被占用 无法删除' }, {})
+  const updated = await def.execute({ action: 'update', id: recorded.item.id,
+    expectedVersion: recorded.item.version, prevention: '统一使用关闭存储的清理函数' }, toolContext)
+  assert.equal(updated.item.id, recorded.item.id)
+  assert.equal(updated.item.pitfall.prevention, '统一使用关闭存储的清理函数')
+  const checked = await def.execute({ action: 'check', query: '数据库被占用 无法删除' }, toolContext)
   assert.equal(checked.found, true)
   const rendered = def.output.render({ action: 'check' }, checked)[0].text
   assert.ok(rendered.includes('先关闭存储'))
@@ -242,7 +270,7 @@ await test('memory_pitfall 记录后可检索并渲染解决办法', async () =>
 
 await test('memory_diff 记录写入并渲染时间线', async () => {
   const def = registered.get('memory_diff')
-  const value = await def.execute({ since: new Date(Date.now() - 60000).toISOString(), limit: 50 }, {})
+  const value = await def.execute({ since: new Date(Date.now() - 60000).toISOString(), limit: 50 }, toolContext)
   assert.ok(value.total >= 1)
   assert.ok(Array.isArray(value.changes))
   const rendered = def.output.render({}, value)[0].text
@@ -251,7 +279,7 @@ await test('memory_diff 记录写入并渲染时间线', async () => {
 
 await test('memory_stats 统计与渲染一致', async () => {
   const def = registered.get('memory_stats')
-  const value = await def.execute({}, {})
+  const value = await def.execute({}, toolContext)
   assert.ok(value.total >= 1)
   assert.equal(typeof value.byLayer, 'object')
   assert.ok(def.output.render({}, value)[0].text.includes('共'))
@@ -259,7 +287,7 @@ await test('memory_stats 统计与渲染一致', async () => {
 
 await test('memory_usage 返回智能体查询用量', async () => {
   const def = registered.get('memory_usage')
-  const value = await def.execute({ type: 'memory' }, {})
+  const value = await def.execute({ type: 'memory' }, toolContext)
   assert.ok(value.calls >= 1)
   assert.ok(value.totalTokens > 0)
   assert.ok(def.output.render({}, value)[0].text.includes('用量'))
@@ -267,10 +295,10 @@ await test('memory_usage 返回智能体查询用量', async () => {
 
 await test('memory_consolidate 列出候选并拒绝空操作', async () => {
   const def = registered.get('memory_consolidate')
-  const value = await def.execute({ action: 'list' }, {})
+  const value = await def.execute({ action: 'list' }, toolContext)
   assert.ok(Array.isArray(value.candidates))
   await assert.rejects(
-    () => def.execute({ action: 'approve' }, {}),
+    () => def.execute({ action: 'approve' }, toolContext),
     (error) => /id/.test(error.message),
   )
 })
@@ -304,22 +332,22 @@ await test('memory_capture 写入事实与笔记并返回计数', async () => {
 
 await test('memory_link 在 JSON 存储上能列空关联，写入被明确拒绝', async () => {
   const def = registered.get('memory_link')
-  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, {})
-  const listed = await def.execute({ action: 'list', id: found.items[0].id }, {})
+  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, toolContext)
+  const listed = await def.execute({ action: 'list', id: found.items[0].id }, toolContext)
   assert.equal(listed.count, 0)
   assert.ok(def.output.render({ action: 'list' }, listed)[0].text.includes('还没有关联'))
   await assert.rejects(
-    () => def.execute({ action: 'link', id: found.items[0].id, targetId: 'mem_missing' }, {}),
+    () => def.execute({ action: 'link', id: found.items[0].id, targetId: 'mem_missing' }, toolContext),
     (error) => /不支持人工关联/.test(error.message),
   )
 })
 
 await test('memory_forget 删除后检索不到', async () => {
   const def = registered.get('memory_forget')
-  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, {})
-  const value = await def.execute({ ids: found.items.map((item) => item.id) }, {})
+  const found = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, toolContext)
+  const value = await def.execute({ ids: found.items.map((item) => item.id) }, toolContext)
   assert.ok(value.deleted >= 1)
-  const after = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, {})
+  const after = await registered.get('memory_search').execute({ query: 'JSON 文件存储' }, toolContext)
   assert.equal(after.total, 0)
 })
 
@@ -330,7 +358,7 @@ await test('工具返回值是无损 JSON', async () => {
     ['memory_stats', {}],
   ]
   for (const [name, args] of samples) {
-    const value = await registered.get(name).execute(args, {})
+    const value = await registered.get(name).execute(args, toolContext)
     assertLossless(value, name)
     assertMatchesSchema(value, registered.get(name).output.schema, name)
   }

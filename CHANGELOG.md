@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0-rc.6]
+
+- Return up to five visible project choices and the total when several names or keys match. An explicit project ID selects its goal and recent progress.
+- Reuse per-record terms and field weights during prompt ranking. Compute query weights from the currently visible candidates for each scoring pass.
+- See the [candidate verification results](docs/reference/memory-0.5.0-rc.6-review.md).
+
+## [0.5.0-rc.5]
+
+- Restore notebook navigation across restarts with an authenticated, profile- and storage-specific project checkpoint.
+- Recheck evidence on explicit context reads and distinguish archived progress from live verification. Generate capture reminders only for admitted capabilities.
+- See the [release acceptance results](docs/reference/memory-0.5.0-rc.5-review.md) for the frozen comparison against 0.4.29.
+
+## [0.5.0-rc.4]
+
+- Restore legacy notebook tool parameters. Add batch review with per-item audit and retry.
+- Recheck host source coordinates and bind artifact evidence to a configured verifier, completed turn and file hash.
+
+## [0.5.0-rc.3]
+
+- Unified seven notebook categories with project ownership, original-text editing for legacy pitfalls, and structured capture of person profiles and events.
+- Added a transactional SQLite migration for reviewed placement, duplicate aliases, and concise long-term pointers. The migration preserves original rows and verifies its backup.
+
+## [0.5.0-rc.2]
+
+- Refined scoped prompt assembly and how it presents applicable actions and reference material.
+- See the [RC2 evaluation](docs/reference/memory-0.5.0-rc.2-review.md) for model decisions, routing latency and rollout status.
+
+## [0.5.0-rc.1]
+
+- Added project, skill, and asset views with scoped evidence, reviewed revisions, and retryable structured capture. The four legacy notebook categories remain available.
+- Added legacy, shadow, and scoped routing modes. Legacy remains the default while the scoped rollout is evaluated.
+- Added an offline legacy review command with backup and row verification, plus atomic snapshots across the supported storage backends.
+- See the [candidate acceptance record](docs/reference/memory-0.5.0-rc.1-review.md) for completed tests and outstanding gates.
+
 ## [Unreleased]
 
 Manual links had exactly one lookup path: the `memories` table. But a store keeps three kinds

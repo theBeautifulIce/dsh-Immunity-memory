@@ -10,11 +10,12 @@
  * 语义清楚：设置页的选择优先于 patch 行，删掉文件就回到出厂默认。
  *
  * 写盘策略：先写同目录的 `.tmp` 再 `rename`（原子替换），写之前按份数轮转备份。
- * 所有失败都不致命 —— 插件在内存里继续工作，只是这次没落盘。
+ * 写入失败抛出错误，便于调用方撤销尚未落盘的变更。
  */
-import { copyFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, renameSync, statSync, unlinkSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
 
 export const STORE_FILE = 'store.json'
 export const STORE_VERSION = 1
@@ -65,6 +66,8 @@ export function emptyState(settings) {
 export function createStore(ctx, log, getSettings) {
   const settingsOf = () => (typeof getSettings === 'function' ? getSettings() : undefined)
   let path = resolveStorePath(ctx, settingsOf())
+  let revision
+  let hydratedItems
 
   const store = {
     get path() {
@@ -79,9 +82,14 @@ export function createStore(ctx, log, getSettings) {
       const next = resolveStorePath(ctx, settingsOf())
       if (next !== path) {
         path = next
+        revision = undefined
+        hydratedItems = undefined
         return true
       }
       return false
+    },
+    acceptHydratedState(state) {
+      hydratedItems = new Map(state.items.map((item) => [item.id, JSON.stringify(item)]))
     },
     /** 文件信息，设置页展示用。 */
     info() {
@@ -100,41 +108,174 @@ export function createStore(ctx, log, getSettings) {
       let text
       try {
         text = readFileSync(path, 'utf8')
-      } catch {
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        revision = null
         return undefined
       }
       try {
         const parsed = JSON.parse(text)
-        if (parsed === null || typeof parsed !== 'object') return undefined
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid memory snapshot')
+        revision = parsed.storageRevision ?? null
         return parsed
       } catch (error) {
-        log('warn', `store.json 解析失败（${message(error)}），本次按空数据启动；下一次保存会覆盖它`)
+        log('warn', `store.json 解析失败（${message(error)}）`)
         try {
           copyFileSync(path, `${path}.corrupt-${Date.now()}`)
         } catch {
           /* 尽力而为 */
         }
-        return undefined
+        throw error
       }
     },
-    /** 原子写入。返回写入时间戳，失败返回 undefined。 */
-    write(state) {
+    /** 在带修订检查的文件锁下原子提交。 */
+    write(state, { replaceAudit = false } = {}) {
+      mkdirSync(dirname(path), { recursive: true })
+      const unlock = lockSnapshot(path)
+      const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`
       try {
-        mkdirSync(dirname(path), { recursive: true })
-        rotateBackups(path, settingsOf()?.storage?.backupKeep ?? 0)
+        const persisted = readSnapshotForWrite(path)
+        const actual = persisted?.storageRevision ?? null
+        if (revision !== undefined && actual !== revision) {
+          throw Object.assign(new Error('记忆库快照已经更新，请重新加载'), { code: 'REVISION_CONFLICT' })
+        }
         const updatedAt = new Date().toISOString()
-        state.updatedAt = updatedAt
-        const tmp = `${path}.tmp`
-        writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`)
+        const next = randomUUID()
+        const quarantine = duplicateItemIds(persisted?.items)
+        const originalItems = Array.isArray(persisted?.items) ? persisted.items : []
+        const originalAudit = Array.isArray(persisted?.audit) ? persisted.audit : []
+        const matchedItems = new Map(originalItems.map((item) => [item?.id, item]))
+        const items = Array.isArray(state.items) ? state.items : []
+        const audit = Array.isArray(state.audit) ? state.audit : []
+        const mutableItems = items.filter((item) => !quarantine.has(item?.id))
+        const mutableIds = new Set(mutableItems.map((item) => item.id))
+        if (duplicateItemIds(mutableItems).size > 0) throw new Error('Snapshot contains duplicate item IDs')
+        const unchangedRawItem = (item) => hydratedItems?.get(item.id) === JSON.stringify(item)
+          ? matchedItems.get(item.id) ?? item : item
+        const keepAudit = hydratedItems && !replaceAudit
+          ? [...originalAudit, ...newAuditEntries(audit, originalAudit.map(auditSignature))]
+          : [...audit.filter((entry) => !quarantine.has(entry?.change?.itemId)),
+              ...originalAudit.filter((entry) => quarantine.has(entry?.change?.itemId))]
+        const snapshot = {
+          ...state, storageRevision: next, updatedAt,
+          items: [...mutableItems.map(unchangedRawItem), ...originalItems.filter((item) => quarantine.has(item?.id)
+            || (hydratedItems && !hydratedItems.has(item?.id) && !mutableIds.has(item?.id)))],
+          audit: keepAudit,
+        }
+        writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, {
+          flag: 'wx', flush: true,
+        })
+        rotateBackups(path, settingsOf()?.storage?.backupKeep ?? 0)
         renameSync(tmp, path)
+        revision = next
+        if (hydratedItems) hydratedItems = new Map(mutableItems.map((item) => [item.id, JSON.stringify(item)]))
+        state.updatedAt = updatedAt
         return updatedAt
       } catch (error) {
         log('warn', `写入 ${path} 失败：${message(error)}`)
-        return undefined
+        throw error
+      } finally {
+        removeQuietly(tmp)
+        unlock()
       }
     },
   }
   return store
+}
+
+function readSnapshotForWrite(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+export function duplicateItemIds(items) {
+  const counts = new Map()
+  for (const item of Array.isArray(items) ? items : []) {
+    if (typeof item?.id === 'string') counts.set(item.id, (counts.get(item.id) ?? 0) + 1)
+  }
+  return new Map([...counts].filter(([, count]) => count > 1))
+}
+
+export function auditSignature(entry) {
+  return JSON.stringify([entry?.at, entry?.action, entry?.change?.itemId, entry?.change?.operation, entry?.actor])
+}
+
+/** Engine snapshots contain a bounded audit view. Persist newly added rows by identity. */
+export function newAuditEntries(entries, storedSignatures) {
+  const remaining = new Map()
+  for (const signature of storedSignatures) remaining.set(signature, (remaining.get(signature) ?? 0) + 1)
+  return entries.filter((entry) => {
+    const signature = auditSignature(entry)
+    const count = remaining.get(signature) ?? 0
+    if (count > 0) remaining.set(signature, count - 1)
+    return count === 0
+  })
+}
+
+export function lockSnapshot(path) {
+  const lock = `${path}.lock`
+  const token = randomUUID()
+  const owner = `${lock}.${token.slice(0, 12)}`
+  const conflict = () => Object.assign(new Error(`记忆库已有写入锁：${lock}`), { code: 'REVISION_CONFLICT' })
+  try {
+    writeFileSync(owner, JSON.stringify({ pid: process.pid, token }), { flag: 'wx' })
+    try {
+      linkSync(owner, lock)
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      const previous = snapshotLockOwner(lock)
+      if (!previous || !definitelyDead(previous.pid)) throw conflict()
+      // A guard unique to the previous lock prevents two reclaimers from
+      // unlinking a replacement lock after another writer acquired it.
+      const guard = `${lock}.recover-${previous.token}`
+      let fd
+      try {
+        fd = openSync(guard, 'wx')
+      } catch (claimError) {
+        if (claimError.code === 'EEXIST') throw conflict()
+        throw claimError
+      }
+      try {
+        if (snapshotLockOwner(lock)?.token !== previous.token || !definitelyDead(previous.pid)) throw conflict()
+        unlinkSync(lock)
+        try {
+          linkSync(owner, lock)
+        } catch (claimError) {
+          if (claimError.code === 'EEXIST') throw conflict()
+          throw claimError
+        }
+      } finally {
+        closeSync(fd)
+        removeQuietly(guard)
+      }
+    }
+    return () => removeQuietly(lock)
+  } finally {
+    removeQuietly(owner)
+  }
+}
+
+function snapshotLockOwner(path) {
+  try {
+    const owner = JSON.parse(readFileSync(path, 'utf8'))
+    if (Number.isSafeInteger(owner?.pid) && owner.pid > 0 && /^[0-9a-f-]{36}$/.test(owner?.token ?? '')) return owner
+  } catch {
+    // Fail closed if the lock cannot be read or has no proven owner.
+  }
+  return null
+}
+
+function definitelyDead(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
 }
 
 /** 把当前文件轮转成 store.bak-1.json … store.bak-N.json。 */

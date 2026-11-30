@@ -10,6 +10,8 @@
  *
  * 设计原则：任何"设置"都必须真的有代码读它。没有实现的开关不放进来。
  */
+import { normalizeProjectBindings } from './read-scope.js'
+import { normalizeRuleVerifiers } from './routing.js'
 
 /** 记忆层定义（供引擎与 UI 共用）。 */
 export const LAYERS = [
@@ -80,13 +82,19 @@ export const LAYER_IDS = LAYERS.map((layer) => layer.id)
 
 /** 记事本定义。 */
 export const NOTEBOOKS = [
-  { id: 'memory', name: { zh: '零碎记忆记事本', en: 'Fragment notes' }, desc: { zh: '一句话就能说完的零碎事实（谁、在哪、叫什么、多少），不需要背景说明', en: 'One-line fragments: who, where, what it is called, how much' } },
-  { id: 'daily', name: { zh: '日常记事本', en: 'Daily notes' }, desc: { zh: '按日期记录的工作日志', en: 'Dated work log' } },
+  { id: 'project', name: { zh: '项目记事本', en: 'Projects' }, desc: { zh: '项目目标、记录、进展及待办', en: 'Project goals, records, progress and todos' } },
+  { id: 'skill', name: { zh: '技能记事本', en: 'Skills' }, desc: { zh: '可复用的方法与步骤', en: 'Reusable methods and procedures' } },
   { id: 'asset', name: { zh: '资产记事本', en: 'Asset notes' }, desc: { zh: '路径、账号、配置等可复用资产', en: 'Paths, accounts and reusable assets' } },
-  { id: 'pitfall', name: { zh: '踩坑笔记', en: 'Pitfall notes' }, desc: { zh: '历史踩坑事件、根因与可复用的解决办法', en: 'Past pitfalls, root causes and reusable fixes' } },
+  { id: 'persona', name: { zh: '角色画像', en: 'Person profiles' }, desc: { zh: '对具体人物或角色的有来源观察', en: 'Source-linked observations about people and roles' } },
+  { id: 'event', name: { zh: '事件观点', en: 'Events and perspectives' }, desc: { zh: '事件、所见和单独标示的观点', en: 'Events, observations and clearly attributed views' } },
+  { id: 'pitfall', name: { zh: '踩坑笔记', en: 'Pitfall notes' }, desc: { zh: '问题现象、根因、解决办法与预防', en: 'Problems, root causes, remedies and prevention' } },
+  { id: 'reference', name: { zh: '参考资料', en: 'Reference notes' }, desc: { zh: '一般参考与保留的资料', en: 'General references and preserved material' } },
 ]
 
 export const NOTEBOOK_IDS = NOTEBOOKS.map((notebook) => notebook.id)
+export const LEGACY_NOTEBOOK_IDS = ['memory', 'daily']
+export const STORED_NOTEBOOK_IDS = [...NOTEBOOK_IDS, ...LEGACY_NOTEBOOK_IDS]
+export const NOTEBOOK_VIEWS = NOTEBOOKS
 
 /**
  * 记忆模板：一套可直接热切换的「不可变层 + 注入策略」。
@@ -144,7 +152,6 @@ export const MEMORY_TEMPLATES = [
     header: [
       '## 长期记忆（dsh-memory-plugin）',
       '下面是从跨会话记忆里挑出的、可能相关的条目。只在确实相关时使用，不要臆造未列出的记忆。',
-      '需要更多细节时用 memory_notes 按分类或关键词列记事索引，再用 memory_get(id) 取全文；新的关键事实用 memory_write 保存。',
     ].join('\n'),
     topN: 6,
     maxChars: 1200,
@@ -157,7 +164,6 @@ export const MEMORY_TEMPLATES = [
     header: [
       '## 项目长期记忆（dsh-memory-plugin · 开发模板）',
       '下面是与当前开发工作相关的历史事实、命令、架构决策与踩坑记录。优先复用这些结论，避免重复试错；与当前代码冲突时以实际代码为准。',
-      '需要更多细节时先用 memory_notes 按分类或关键词列记事索引（可用 notebook 限定到踩坑/日常本），再用 memory_get(id) 取全文；新的关键事实用 memory_write 保存，并填写保鲜期。',
     ].join('\n'),
     topN: 10,
     maxChars: 1800,
@@ -170,7 +176,6 @@ export const MEMORY_TEMPLATES = [
     header: [
       '## 跨会话记忆（dsh-memory-plugin · QQ 机器人）',
       '下面是可能相关的用户偏好、群聊背景与稳定约定。只在当前对话确实需要时使用；不要把 A 群/私聊的内容带到 B 群，也不要编造未列出的记忆。',
-      '需要更多细节时先用 memory_notes 按分类或关键词列记事索引，再用 memory_get(id) 取全文；新的稳定偏好用 memory_write 保存，并填写保鲜期。',
     ].join('\n'),
     topN: 8,
     maxChars: 900,
@@ -257,7 +262,6 @@ export function consolidationTargetFor(itemLayer, settings) {
 
 /** 注入预算：默认跟随模板，打开 overrideBudget 后才读 prompt.topN / maxChars。 */
 export function promptBudget(settings) {
-  const template = activeTemplate(settings)
   const prompt = settings?.prompt ?? {}
   if (prompt.overrideBudget === true) {
     return {
@@ -265,6 +269,7 @@ export function promptBudget(settings) {
       maxChars: Math.max(0, Number(prompt.maxChars) || 0),
     }
   }
+  const template = activeTemplate(settings)
   return { topN: template.topN, maxChars: template.maxChars }
 }
 
@@ -272,6 +277,7 @@ export function promptBudget(settings) {
 /** 出厂默认设置。 */
 export const DEFAULT_SETTINGS = {
   enabled: true,
+  enhancement: { mode: 'legacy', projectBindings: [], ruleVerifiers: [] },
   ui: {
     language: 'auto',
     pageSize: 20,
@@ -391,7 +397,7 @@ export const DEFAULT_SETTINGS = {
     // 全局规则处理）。只归档，不删除：archived 条目仍能在面板里筛出来、能导出。
     retention: {
       byLayer: { L2: 0, L4: 0, L5: 0, L6: 0, L7: 0 },
-      byNotebook: { memory: 0, daily: 0, asset: 0, pitfall: 0 },
+      byNotebook: Object.fromEntries(STORED_NOTEBOOK_IDS.map((id) => [id, 0])),
     },
   },
   performance: {
@@ -424,6 +430,20 @@ const SORT_OPTIONS = [
  * `path` 是 `DEFAULT_SETTINGS` 里的点分路径。
  */
 export const SETTINGS_SCHEMA = [
+  {
+    id: 'enhancement',
+    title: { zh: '按项目使用记忆', en: 'Project memory' },
+    fields: [{
+      path: 'enhancement.mode',
+      type: 'select',
+      label: { zh: '记忆路由模式', en: 'Memory routing mode' },
+      options: [
+        { value: 'legacy', label: { zh: '旧版', en: 'Legacy' } },
+        { value: 'shadow', label: { zh: '影子对照', en: 'Shadow' } },
+        { value: 'scoped', label: { zh: '项目路由与严格录入', en: 'Scoped routing and strict writes' } },
+      ],
+    }],
+  },
   {
     id: 'general',
     title: { zh: '通用', en: 'General' },
@@ -1170,12 +1190,7 @@ export const SETTINGS_SCHEMA = [
           en: 'Archive entries of this layer untouched for this long; 0 means unset.',
         },
       })),
-      ...[
-        ['memory', '记忆本', 'memory notebook'],
-        ['daily', '日志本', 'daily notebook'],
-        ['asset', '资料本', 'asset notebook'],
-        ['pitfall', '踩坑本', 'pitfall notebook'],
-      ].map(([notebook, zh, en]) => ({
+      ...NOTEBOOKS.map(({ id: notebook, name: { zh, en } }) => ({
         path: `maintenance.retention.byNotebook.${notebook}`,
         type: 'number',
         min: 0,
@@ -1233,6 +1248,9 @@ export const SETTINGS_SCHEMA = [
 
 /** 扁平字段表（校验与默认值遍历用）。 */
 export const SETTINGS_FIELDS = SETTINGS_SCHEMA.flatMap((group) => group.fields)
+const settingsFields = [...SETTINGS_FIELDS, ...LEGACY_NOTEBOOK_IDS.map((id) => ({
+  path: `maintenance.retention.byNotebook.${id}`, type: 'number', min: 0, max: 3650,
+}))]
 
 export const SORT_CHOICES = SORT_OPTIONS
 
@@ -1292,7 +1310,7 @@ export function coerceField(field, value) {
 export function normalizeSettings(raw = {}) {
   const source = raw !== null && typeof raw === 'object' ? raw : {}
   const next = clone(DEFAULT_SETTINGS)
-  for (const field of SETTINGS_FIELDS) {
+  for (const field of settingsFields) {
     const candidate = getPath(source, field.path)
     if (candidate === undefined) continue
     const value = coerceField(field, candidate)
@@ -1307,6 +1325,8 @@ export function normalizeSettings(raw = {}) {
   }
   // 模板不是 schema 里的静态下拉：自定义模板 + 当前模板 id 必须整体保留。
   next.prompt.customTemplates = normalizeCustomTemplates(source.prompt?.customTemplates)
+  next.enhancement.projectBindings = normalizeProjectBindings(source.enhancement?.projectBindings)
+  next.enhancement.ruleVerifiers = normalizeRuleVerifiers(source.enhancement?.ruleVerifiers)
   const requestedTemplate = source.prompt?.template
   if (typeof requestedTemplate === 'string' && allTemplates(next).some((template) => template.id === requestedTemplate)) {
     next.prompt.template = requestedTemplate
@@ -1321,11 +1341,17 @@ export function normalizeSettings(raw = {}) {
 export function applySettingsPatch(current, patch) {
   const base = normalizeSettings(current ?? {})
   if (patch === null || typeof patch !== 'object') return base
-  for (const field of SETTINGS_FIELDS) {
+  for (const field of settingsFields) {
     if (!(field.path in flatten(patch))) continue
     const candidate = getPath(patch, field.path)
     const value = coerceField(field, candidate)
     if (value !== undefined) setPath(base, field.path, value)
+  }
+  if (Array.isArray(patch.enhancement?.projectBindings)) {
+    base.enhancement.projectBindings = normalizeProjectBindings(patch.enhancement.projectBindings)
+  }
+  if (Array.isArray(patch.enhancement?.ruleVerifiers)) {
+    base.enhancement.ruleVerifiers = normalizeRuleVerifiers(patch.enhancement.ruleVerifiers)
   }
   // 兼容旧客户端：模板切换以前走 settings.save 的 prompt.template。
   const requestedTemplate = getPath(patch, 'prompt.template')

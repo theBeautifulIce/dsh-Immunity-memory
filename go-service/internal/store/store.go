@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,45 +31,53 @@ import (
 
 // Source 是条目的来源信息。
 type Source struct {
-	Kind       string           `json:"kind"`
-	SessionID  *string          `json:"sessionId"`
-	Workspace  *string          `json:"workspace"`
-	Quote      *string          `json:"quote,omitempty"`
-	Turn       *int             `json:"turn,omitempty"`
-	Confidence *float64         `json:"confidence,omitempty"`
-	Orchestra  *OrchestraSource `json:"orchestra,omitempty"`
+	Kind            string           `json:"kind"`
+	SessionID       *string          `json:"sessionId"`
+	Workspace       *string          `json:"workspace"`
+	Quote           *string          `json:"quote,omitempty"`
+	Turn            *int             `json:"turn,omitempty"`
+	Confidence      *float64         `json:"confidence,omitempty"`
+	ScopeUnassigned bool             `json:"scopeUnassigned,omitempty"`
+	Rationale       *string          `json:"rationale,omitempty"`
+	Role            *string          `json:"role,omitempty"`
+	Profile         *string          `json:"profile,omitempty"`
+	ProjectID       *string          `json:"projectId,omitempty"`
+	Actor           *string          `json:"actor,omitempty"`
+	Orchestra       *OrchestraSource `json:"orchestra,omitempty"`
 }
 
 // Item 与 Node 侧的条目结构一一对应。
 type Item struct {
-	ID           string   `json:"id"`
-	Type         string   `json:"type"`
-	Layer        string   `json:"layer"`
-	Notebook     *string  `json:"notebook"`
-	Title        string   `json:"title"`
-	Content      string   `json:"content"`
-	Tags         []string `json:"tags"`
-	Questions    []string `json:"questions,omitempty"`
-	Refs         []string `json:"refs,omitempty"`
-	IndexMode    bool     `json:"indexMode,omitempty"`
-	Importance   int      `json:"importance"`
-	Status       string   `json:"status"`
-	Pinned       bool     `json:"pinned"`
-	TTLDays      *int     `json:"ttlDays"`
-	ExpiresAt    *string  `json:"expiresAt"`
-	Source       Source   `json:"source"`
-	CreatedAt    string   `json:"createdAt"`
-	UpdatedAt    string   `json:"updatedAt"`
-	LastAccessAt string   `json:"lastAccessAt"`
-	AccessCount  int      `json:"accessCount"`
-	Version      int      `json:"version"`
-	Conflicts    []string `json:"conflicts"`
-	DuplicateOf  *string  `json:"duplicateOf,omitempty"`
-	Key          *string  `json:"key,omitempty"`
-	Supersedes   []string `json:"supersedes,omitempty"`
-	SupersededBy *string  `json:"supersededBy,omitempty"`
-	ValidFrom    *string  `json:"validFrom,omitempty"`
-	ValidTo      *string  `json:"validTo,omitempty"`
+	ID           string          `json:"id"`
+	Type         string          `json:"type"`
+	Layer        string          `json:"layer"`
+	Notebook     *string         `json:"notebook"`
+	Title        string          `json:"title"`
+	Content      string          `json:"content"`
+	Tags         []string        `json:"tags"`
+	Questions    []string        `json:"questions,omitempty"`
+	Refs         []string        `json:"refs,omitempty"`
+	IndexMode    bool            `json:"indexMode,omitempty"`
+	Importance   int             `json:"importance"`
+	Status       string          `json:"status"`
+	Pinned       bool            `json:"pinned"`
+	TTLDays      *int            `json:"ttlDays"`
+	ExpiresAt    *string         `json:"expiresAt"`
+	Source       Source          `json:"source"`
+	CreatedAt    string          `json:"createdAt"`
+	UpdatedAt    string          `json:"updatedAt"`
+	LastAccessAt string          `json:"lastAccessAt"`
+	AccessCount  int             `json:"accessCount"`
+	Version      int             `json:"version"`
+	Conflicts    []string        `json:"conflicts"`
+	DuplicateOf  *string         `json:"duplicateOf,omitempty"`
+	Key          *string         `json:"key,omitempty"`
+	Supersedes   []string        `json:"supersedes,omitempty"`
+	SupersededBy *string         `json:"supersededBy,omitempty"`
+	ValidFrom    *string         `json:"validFrom,omitempty"`
+	ValidTo      *string         `json:"validTo,omitempty"`
+	Record       json.RawMessage `json:"record,omitempty"`
+	Migration    json.RawMessage `json:"migration,omitempty"`
 }
 
 // AuditEntry 是 changelog 的一行。
@@ -115,7 +124,7 @@ type execer interface {
 }
 
 // SchemaVersion 是当前迁移版本。
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 // Open 打开数据库并执行迁移。
 func Open(path string, logf func(string, ...any)) (*Store, error) {
@@ -137,8 +146,7 @@ func Open(path string, logf func(string, ...any)) (*Store, error) {
 		return nil, fmt.Errorf("初始化数据库失败: %w (dsn=%s)", err, dsn)
 	}
 	if err := s.backfillIndexes(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("补齐索引失败: %w (dsn=%s)", err, dsn)
+		logf("派生索引待重建：%v", err)
 	}
 	// 旧库的 relationships 里只有 conflict 边（甚至一条都没有）：开机补一次相关边，
 	// 让图谱在第一次检索之前就有东西可走。失败不影响启动，检索仍可用。
@@ -171,6 +179,7 @@ func (s *Store) migrate() error {
 		{3, "语义向量表 memory_vectors", migrateV3},
 		{4, "过滤用 items_meta 表", migrateV4},
 		{5, "编排记忆写入凭据与 attempt 围栏", migrateGoverned},
+		{6, "跨存储快照修订号", migrateSnapshotRevision},
 	}
 	// 迁移版本表与 Node 回退层分开：两边版本号含义不同（Node v2=向量表，Go v2=FTS5）。
 	// 共用 schema_migrations 会让 Go 看到旧库的 version=2 而跳过建 items_fts，检索直接报错。
@@ -216,36 +225,52 @@ func (s *Store) migrate() error {
 // Node 回退层用不了 FTS5，它建的库里 items_fts / memory_vectors 是空的；
 // 如果只在条目变更时才写索引，升级后旧记忆会检索不到。
 func (s *Store) backfillIndexes() error {
-	total := 0
-	for _, table := range []string{"memories", "events", "assets"} {
-		var count int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil {
-			return err
-		}
-		total += count
-	}
-	var indexed int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM items_fts`).Scan(&indexed); err != nil {
-		return err
-	}
-	var vectored int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM memory_vectors`).Scan(&vectored); err != nil {
-		return err
-	}
-	if indexed == total && vectored == total {
-		return nil
-	}
-	state, err := s.Load()
+	state, _, err := s.LoadSnapshot()
 	if err != nil {
 		return err
 	}
-	if len(state.Items) == 0 {
-		return nil
-	}
-	if err := s.UpsertItems(state.Items); err != nil {
+	var fulltext, vectors int
+	if err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM items_fts), (SELECT COUNT(*) FROM memory_vectors)`).Scan(&fulltext, &vectors); err != nil {
 		return err
 	}
-	s.logf("已补齐旧库索引：%d 条（FTS5 + 语义向量）", len(state.Items))
+	// A Node SQLite writer can have changed row contents without changing the count.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	pending, _, err := readConfig(tx, "itemIndexPending")
+	if err != nil {
+		return err
+	}
+	quarantine, err := quarantinedIDs(tx)
+	if err != nil {
+		return err
+	}
+	eligible := make([]Item, 0, len(state.Items))
+	for _, item := range state.Items {
+		if !quarantine[item.ID] {
+			eligible = append(eligible, item)
+		}
+	}
+	if fulltext == len(eligible) && vectors == len(eligible) && string(pending) != "true" {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM items_fts; DELETE FROM memory_vectors; DELETE FROM items_meta`); err != nil {
+		return err
+	}
+	for _, item := range eligible {
+		if err := s.updateItemIndexes(tx, item); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM config WHERE key = 'itemIndexPending'`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.logf("已补齐旧库索引：%d 条（FTS5 + 语义向量）", len(eligible))
 	return nil
 }
 
@@ -376,14 +401,33 @@ func migrateV3(db execer) error {
 
 // Load 读出完整快照。
 func (s *Store) Load() (*State, error) {
+	state, _, err := s.LoadSnapshot()
+	return state, err
+}
+
+func (s *Store) LoadSnapshot() (*State, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	var revision int64
+	if err := tx.QueryRow("SELECT revision FROM snapshot_revision WHERE id = 1").Scan(&revision); err != nil {
+		return nil, 0, err
+	}
+	state, err := loadState(tx)
+	return state, revision, err
+}
+
+func loadState(tx *sql.Tx) (*State, error) {
 	state := &State{Version: SchemaVersion, Settings: json.RawMessage(`{}`), Meta: json.RawMessage(`{}`)}
-	if value, ok, err := s.config("settings"); err == nil && ok {
+	if value, ok, err := readConfig(tx, "settings"); err == nil && ok {
 		state.Settings = value
 	}
-	if value, ok, err := s.config("meta"); err == nil && ok {
+	if value, ok, err := readConfig(tx, "meta"); err == nil && ok {
 		state.Meta = value
 	}
-	if value, ok, err := s.config("createdAt"); err == nil && ok {
+	if value, ok, err := readConfig(tx, "createdAt"); err == nil && ok {
 		var createdAt string
 		if json.Unmarshal(value, &createdAt) == nil {
 			state.CreatedAt = createdAt
@@ -395,23 +439,23 @@ func (s *Store) Load() (*State, error) {
 	state.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 
 	items := []Item{}
-	memories, err := s.loadMemories()
+	memories, err := loadMemoryRows(tx, "")
 	if err != nil {
 		return nil, err
 	}
 	items = append(items, memories...)
-	events, err := s.loadEvents()
+	events, err := loadEvents(tx)
 	if err != nil {
 		return nil, err
 	}
 	items = append(items, events...)
-	assets, err := s.loadAssets()
+	assets, err := loadAssets(tx)
 	if err != nil {
 		return nil, err
 	}
 	items = append(items, assets...)
 
-	conflicts, err := s.conflictEdges()
+	conflicts, err := conflictEdges(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -421,8 +465,9 @@ func (s *Store) Load() (*State, error) {
 		}
 	}
 	state.Items = items
+	state.Meta = loadLegacyReview(tx, items, state.Meta)
 
-	audit, err := s.loadAudit()
+	audit, err := loadAudit(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -460,22 +505,24 @@ func loadMemoryRows(db execer, where string, args ...any) ([]Item, error) {
 			item.TTLDays = &days
 		}
 		var meta struct {
-			Notebook     *string  `json:"notebook"`
-			Tags         []string `json:"tags"`
-			Questions    []string `json:"questions"`
-			Refs         []string `json:"refs"`
-			IndexMode    bool     `json:"indexMode"`
-			Pinned       bool     `json:"pinned"`
-			ExpiresAt    *string  `json:"expiresAt"`
-			Source       *Source  `json:"source"`
-			Version      int      `json:"version"`
-			Conflicts    []string `json:"conflicts"`
-			DuplicateOf  *string  `json:"duplicateOf"`
-			Key          *string  `json:"key"`
-			Supersedes   []string `json:"supersedes"`
-			SupersededBy *string  `json:"supersededBy"`
-			ValidFrom    *string  `json:"validFrom"`
-			ValidTo      *string  `json:"validTo"`
+			Notebook     *string         `json:"notebook"`
+			Tags         []string        `json:"tags"`
+			Questions    []string        `json:"questions"`
+			Refs         []string        `json:"refs"`
+			IndexMode    bool            `json:"indexMode"`
+			Pinned       bool            `json:"pinned"`
+			ExpiresAt    *string         `json:"expiresAt"`
+			Source       *Source         `json:"source"`
+			Version      int             `json:"version"`
+			Conflicts    []string        `json:"conflicts"`
+			DuplicateOf  *string         `json:"duplicateOf"`
+			Key          *string         `json:"key"`
+			Supersedes   []string        `json:"supersedes"`
+			SupersededBy *string         `json:"supersededBy"`
+			ValidFrom    *string         `json:"validFrom"`
+			ValidTo      *string         `json:"validTo"`
+			Record       json.RawMessage `json:"record"`
+			Migration    json.RawMessage `json:"migration"`
 		}
 		if err := json.Unmarshal([]byte(metadata), &meta); err == nil {
 			item.Notebook = meta.Notebook
@@ -508,14 +555,16 @@ func loadMemoryRows(db execer, where string, args ...any) ([]Item, error) {
 			item.SupersededBy = meta.SupersededBy
 			item.ValidFrom = meta.ValidFrom
 			item.ValidTo = meta.ValidTo
+			item.Record = meta.Record
+			item.Migration = meta.Migration
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) loadEvents() ([]Item, error) {
-	rows, err := s.db.Query(`SELECT id, timestamp, COALESCE(title, ''), COALESCE(content, ''), COALESCE(summary, ''),
+func loadEvents(db execer) ([]Item, error) {
+	rows, err := db.Query(`SELECT id, timestamp, COALESCE(title, ''), COALESCE(content, ''), COALESCE(summary, ''),
 		COALESCE(tags, '[]'), COALESCE(importance, 0.5), session_id FROM events`)
 	if err != nil {
 		return nil, err
@@ -534,10 +583,7 @@ func (s *Store) loadEvents() ([]Item, error) {
 		item.Layer = "L5"
 		notebook := "daily"
 		item.Notebook = &notebook
-		item.Content = content
-		if content == "" {
-			item.Content = summary
-		}
+		item.Content = legacyDailyContent(content, summary)
 		json.Unmarshal([]byte(tagJSON), &item.Tags)
 		if item.Tags == nil {
 			item.Tags = []string{}
@@ -548,18 +594,20 @@ func (s *Store) loadEvents() ([]Item, error) {
 		item.UpdatedAt = timestamp
 		item.LastAccessAt = timestamp
 		item.Version = 1
-		item.Source = Source{Kind: "user"}
+		item.Status = "active"
+		item.Source = Source{Kind: "user", ScopeUnassigned: true}
 		if sessionID.Valid {
 			value := sessionID.String
 			item.Source.SessionID = &value
 		}
+		applyNoteDetails(content, &item)
 		out = append(out, item)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) loadAssets() ([]Item, error) {
-	rows, err := s.db.Query(`SELECT id, name, COALESCE(description, ''), COALESCE(data, '{}'),
+func loadAssets(db execer) ([]Item, error) {
+	rows, err := db.Query(`SELECT id, name, COALESCE(description, ''), COALESCE(data, '{}'),
 		created_at, COALESCE(last_used, created_at), COALESCE(usage_count, 0), COALESCE(tags, '[]') FROM assets`)
 	if err != nil {
 		return nil, err
@@ -578,6 +626,7 @@ func (s *Store) loadAssets() ([]Item, error) {
 			Status     string  `json:"status"`
 			Pinned     bool    `json:"pinned"`
 			Version    int     `json:"version"`
+			UpdatedAt  string  `json:"updatedAt"`
 		}
 		json.Unmarshal([]byte(data), &payload)
 		score = payload.Importance
@@ -600,14 +649,19 @@ func (s *Store) loadAssets() ([]Item, error) {
 		if item.Tags == nil {
 			item.Tags = []string{}
 		}
-		item.Source = Source{Kind: "user"}
+		item.Source = Source{Kind: "user", ScopeUnassigned: true}
+		item.UpdatedAt = payload.UpdatedAt
+		if item.UpdatedAt == "" {
+			item.UpdatedAt = item.CreatedAt
+		}
+		applyNoteDetails(data, &item)
 		out = append(out, item)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) conflictEdges() (map[string][]string, error) {
-	rows, err := s.db.Query(`SELECT source_id, target_id FROM relationships WHERE edge_type = 'conflict'`)
+func conflictEdges(db execer) (map[string][]string, error) {
+	rows, err := db.Query(`SELECT source_id, target_id FROM relationships WHERE edge_type = 'conflict'`)
 	if err != nil {
 		return nil, err
 	}
@@ -623,8 +677,8 @@ func (s *Store) conflictEdges() (map[string][]string, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) loadAudit() ([]AuditEntry, error) {
-	rows, err := s.db.Query(`SELECT timestamp, operation, COALESCE(reason, ''), COALESCE(triggered_by, 'system'), COALESCE(change_details, '') FROM changelog ORDER BY timestamp ASC`)
+func loadAudit(db execer) ([]AuditEntry, error) {
+	rows, err := db.Query(`SELECT timestamp, operation, COALESCE(reason, ''), COALESCE(triggered_by, 'system'), COALESCE(change_details, '') FROM changelog ORDER BY timestamp ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -656,7 +710,15 @@ func (s *Store) UpsertItems(items []Item) error {
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	quarantine, err := quarantinedIDs(tx)
+	if err != nil {
+		return err
+	}
 	for _, item := range items {
+		if quarantine[item.ID] {
+			return ErrAmbiguousItemID
+		}
 		if err := s.upsertItem(tx, item); err != nil {
 			tx.Rollback()
 			return err
@@ -674,7 +736,32 @@ func (s *Store) upsertItem(tx *sql.Tx, item Item) error {
 }
 
 func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions bool) error {
+	if err := writeItemRows(tx, item, replaceQuestions); err != nil {
+		return err
+	}
+	return s.updateItemIndexes(tx, item)
+}
+
+func writeItemRows(tx *sql.Tx, item Item, replaceQuestions bool) error {
 	score := float64(clampImportance(item.Importance)) / 10
+	if !replaceQuestions {
+		chosen := "memories"
+		if item.Type == "note" && item.Notebook != nil {
+			switch *item.Notebook {
+			case "daily":
+				chosen = "events"
+			case "asset":
+				chosen = "assets"
+			}
+		}
+		for _, table := range []string{"memories", "events", "assets"} {
+			if table != chosen {
+				if _, err := tx.Exec("DELETE FROM "+table+" WHERE id = ?", item.ID); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	switch {
 	case item.Type == "note" && item.Notebook != nil && *item.Notebook == "daily":
 		if _, err := tx.Exec(`DELETE FROM events WHERE id = ?`, item.ID); err != nil {
@@ -682,17 +769,14 @@ func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions 
 		}
 		if _, err := tx.Exec(`INSERT INTO events (id, timestamp, event_type, title, summary, content, tags, participants, importance, session_id)
 			VALUES (?, ?, 'daily', ?, ?, ?, ?, '[]', ?, ?)`,
-			item.ID, item.CreatedAt, item.Title, item.Content, item.Content, jsonString(item.Tags), score, item.Source.SessionID); err != nil {
+			item.ID, item.CreatedAt, item.Title, item.Content, notePayload(item, score), jsonString(item.Tags), score, item.Source.SessionID); err != nil {
 			return err
 		}
 	case item.Type == "note" && item.Notebook != nil && *item.Notebook == "asset":
 		if _, err := tx.Exec(`DELETE FROM assets WHERE id = ?`, item.ID); err != nil {
 			return err
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"content": item.Content, "importance": score, "status": item.Status,
-			"updatedAt": item.UpdatedAt, "version": item.Version, "pinned": item.Pinned,
-		})
+		payload := notePayload(item, score)
 		if _, err := tx.Exec(`INSERT INTO assets (id, asset_type, name, description, sensitivity_level, data, access_control, created_at, last_used, usage_count, tags)
 			VALUES (?, 'notebook', ?, ?, 'low', ?, '{}', ?, ?, ?, ?)`,
 			item.ID, item.Title, item.Content, string(payload), item.CreatedAt, item.LastAccessAt, item.AccessCount, jsonString(item.Tags)); err != nil {
@@ -713,7 +797,7 @@ func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions 
 			"expiresAt": item.ExpiresAt, "source": item.Source, "version": item.Version,
 			"conflicts": item.Conflicts, "duplicateOf": item.DuplicateOf,
 			"key": item.Key, "supersedes": item.Supersedes, "supersededBy": item.SupersededBy,
-			"validFrom": item.ValidFrom, "validTo": item.ValidTo,
+			"validFrom": item.ValidFrom, "validTo": item.ValidTo, "record": item.Record, "migration": item.Migration,
 		})
 		freshness := sql.NullInt64{}
 		if item.TTLDays != nil {
@@ -731,6 +815,20 @@ func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions 
 			return err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM relationships WHERE source_id = ? AND edge_type = 'conflict' AND `+uniqueRelationshipEndpoints, item.ID); err != nil {
+		return err
+	}
+	for _, target := range item.Conflicts {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO relationships (id, source_id, target_id, edge_type, weight, created_at, metadata)
+			SELECT ?, ?, ?, 'conflict', 1.0, ?, '{}' WHERE ? NOT IN (`+ambiguousIDsQuery+`)`,
+			item.ID+":"+target, item.ID, target, time.Now().UTC().Format(time.RFC3339Nano), target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) updateItemIndexes(tx *sql.Tx, item Item) error {
 	if _, err := tx.Exec(`DELETE FROM items_fts WHERE item_id = ?`, item.ID); err != nil {
 		return err
 	}
@@ -746,16 +844,6 @@ func (s *Store) upsertItemWithQuestions(tx *sql.Tx, item Item, replaceQuestions 
 		ON CONFLICT(id) DO UPDATE SET vec = excluded.vec, signature = excluded.signature, updated_at = excluded.updated_at`,
 		item.ID, text.Dim, encoded, signature, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM relationships WHERE source_id = ? AND edge_type = 'conflict'`, item.ID); err != nil {
-		return err
-	}
-	for _, target := range item.Conflicts {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO relationships (id, source_id, target_id, edge_type, weight, created_at, metadata)
-			VALUES (?, ?, ?, 'conflict', 1.0, ?, '{}')`,
-			item.ID+":"+target, item.ID, target, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
 	}
 	if err := s.upsertMeta(tx, item); err != nil {
 		return err
@@ -774,6 +862,34 @@ func (s *Store) DeleteItems(ids []string) error {
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	quarantine, err := quarantinedIDs(tx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if quarantine[id] {
+			return ErrAmbiguousItemID
+		}
+	}
+	if err := deleteItems(tx, ids); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// 删掉的条目可能带着边一起走了，剩下的条目需要重新连边。
+	return s.syncRelatedEdgesLocked()
+}
+
+func deleteItems(tx *sql.Tx, ids []string) error {
+	if err := deleteItemRows(tx, ids); err != nil {
+		return err
+	}
+	return deleteItemIndexes(tx, ids)
+}
+
+func deleteItemRows(tx *sql.Tx, ids []string) error {
 	for _, id := range ids {
 		statements := []struct {
 			sql  string
@@ -782,23 +898,30 @@ func (s *Store) DeleteItems(ids []string) error {
 			{`DELETE FROM memories WHERE id = ?`, []any{id}},
 			{`DELETE FROM events WHERE id = ?`, []any{id}},
 			{`DELETE FROM assets WHERE id = ?`, []any{id}},
-			{`DELETE FROM items_fts WHERE item_id = ?`, []any{id}},
-			{`DELETE FROM memory_vectors WHERE id = ?`, []any{id}},
-			{`DELETE FROM relationships WHERE source_id = ? OR target_id = ?`, []any{id, id}},
-			{`DELETE FROM items_meta WHERE id = ?`, []any{id}},
+			{`DELETE FROM relationships WHERE (source_id = ? OR target_id = ?) AND ` + uniqueRelationshipEndpoints, []any{id, id}},
 		}
 		for _, statement := range statements {
 			if _, err := tx.Exec(statement.sql, statement.args...); err != nil {
-				tx.Rollback()
 				return err
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
+	return nil
+}
+
+func deleteItemIndexes(tx *sql.Tx, ids []string) error {
+	for _, id := range ids {
+		for _, statement := range []string{
+			"DELETE FROM items_fts WHERE item_id = ?",
+			"DELETE FROM memory_vectors WHERE id = ?",
+			"DELETE FROM items_meta WHERE id = ?",
+		} {
+			if _, err := tx.Exec(statement, id); err != nil {
+				return err
+			}
+		}
 	}
-	// 删掉的条目可能带着边一起走了，剩下的条目需要重新连边。
-	return s.syncRelatedEdgesLocked()
+	return nil
 }
 
 // upsertMeta 同步过滤用元数据（layer/type/status/notebook/tags）。
@@ -827,9 +950,9 @@ func (s *Store) SetConfig(key string, value json.RawMessage) error {
 	return err
 }
 
-func (s *Store) config(key string) (json.RawMessage, bool, error) {
+func readConfig(tx *sql.Tx, key string) (json.RawMessage, bool, error) {
 	var value string
-	err := s.db.QueryRow(`SELECT value FROM config WHERE key = ?`, key).Scan(&value)
+	err := tx.QueryRow(`SELECT value FROM config WHERE key = ?`, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -941,17 +1064,21 @@ func (s *Store) Backup(tag string) (BackupInfo, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	stamp := time.Now().UTC().Format("20060102-150405")
+	stamp := time.Now().UTC().Format("20060102-150405.000000000")
+	tag = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, tag)
 	target := filepath.Join(dir, fmt.Sprintf("backup_%s_%s.sqlite3", stamp, tag))
-	data, err := os.ReadFile(s.path)
+	if _, err := s.db.Exec("VACUUM INTO ?", target); err != nil {
+		return BackupInfo{}, err
+	}
+	info, err := os.Stat(target)
 	if err != nil {
 		return BackupInfo{}, err
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
-		return BackupInfo{}, err
-	}
-	info, _ := os.Stat(target)
 	pruneBackups(dir, 10)
 	return BackupInfo{Name: filepath.Base(target), Path: target, Bytes: info.Size(), ModifiedAt: info.ModTime().UTC().Format(time.RFC3339Nano)}, nil
 }
@@ -1024,6 +1151,11 @@ func (s *Store) Verify() (bool, string, error) {
 
 // DB 暴露底层句柄（检索层用）。
 func (s *Store) DB() *sql.DB { return s.db }
+
+func (s *Store) IndexPending() bool {
+	var marker string
+	return s.db.QueryRow("SELECT value FROM config WHERE key = 'itemIndexPending'").Scan(&marker) == nil && marker == "true"
+}
 
 // ---------------------------------------------------------------- 辅助函数 --
 
@@ -1129,6 +1261,8 @@ func dsnFor(path string) string {
 	if !strings.HasPrefix(normalized, "/") {
 		normalized = "/" + normalized
 	}
-	return "file://" + normalized +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(memory)&_pragma=foreign_keys(1)"
+	return (&url.URL{
+		Scheme: "file", Path: normalized,
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(memory)&_pragma=foreign_keys(1)",
+	}).String()
 }
