@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.6-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.7-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,10 @@
 </p>
 
 > 技术插件 id 仍为 **`dsh-memory-plugin`**，仓库与项目名为 **`dsh-Immunity-memory`**。改名只影响项目品牌，不影响已有安装、配置路径或工具名。
+
+### 0.5.0-rc.7 源码候选版
+
+替换导入须先预览并确认，且需要可恢复的原生备份。维护页可选择并校验指定快照。要试用有界记忆摘要，设置 `enhancement.mode=scoped` 和 `prompt.fullInject=false`；要试用工具按需加载，另开 `tools.progressive` 并重新加载插件。两项试验均不改变旧默认。
 
 ### 0.5.0-rc.6 候选版
 
@@ -311,6 +315,7 @@ Go 服务二进制在启动时复制到 `<库目录>\service\<platform>-<arch>\`
 | `storage.backupKeep` | `3` | 轮转备份保留份数 |
 | `performance.nativeCore` | `true` | 是否启用 Rust 原生核心 |
 | `tools.enabled` | `true` | 是否向模型暴露记忆工具 |
+| `tools.progressive` | `false` | 试验开关，重新加载插件后生效。支持条件注册的宿主常驻四个查询工具和 `memory_discover`；可用 `list`、`load`、`unload` 为当前回合加载或卸载已获准工具。加载不会执行工具，下一推理步起可调用。旧宿主仅保留查询。 |
 
 完整 schema 在 `packages/memory-plugin/lib/settings.js`，界面会自动渲染。
 

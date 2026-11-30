@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.6-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.7-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,10 @@
 </p>
 
 > The technical plugin id remains **`dsh-memory-plugin`**; the repository and project name is **`dsh-Immunity-memory`**. The rename only affects branding, not existing installs, config paths, or tool names.
+
+### 0.5.0-rc.7 source candidate
+
+Replace imports require preview, confirmation and a recoverable native snapshot. Select a snapshot in Maintenance to verify and restore it. For bounded memory summaries, use `enhancement.mode=scoped` and `prompt.fullInject=false`. To opt in to tool discovery separately, enable `tools.progressive` and reload the plugin. Legacy defaults remain unchanged.
 
 ### 0.5.0-rc.6 release candidate
 
@@ -309,6 +313,7 @@ Settings save immediately and can be reset to defaults. The most useful keys:
 | `storage.backupKeep` | `3` | Rotating backups to keep |
 | `performance.nativeCore` | `true` | Enable the Rust native core |
 | `tools.enabled` | `true` | Expose memory tools to the model |
+| `tools.progressive` | `false` | Opt-in; reload the plugin. Capable hosts expose four read tools and `memory_discover`. List, load or unload already authorized tools for the current turn; invoke the original tool from the next inference step. Older hosts retain read tools only. |
 
 The full schema lives in `packages/memory-plugin/lib/settings.js`; the UI renders it automatically.
 

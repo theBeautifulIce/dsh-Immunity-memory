@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -127,6 +128,15 @@ function observeFetch() {
         model, temperature, maxOutputTokens, seedTransmitted,
         toolChoice: Object.hasOwn(body, 'tool_choice') ? body.tool_choice?.type ?? 'unspecified-type' : 'omitted',
       }
+      if (observed.declaredTools) {
+        const projected = body.tools?.map(({name, description, input_schema: parameters}) => ({name, description, parameters}))
+        const expected = observed.declaredTools.map(({name, description, parameters}) => ({name, description, parameters}))
+        if (!isDeepStrictEqual(projected, expected)) {
+          observed.invalidSchemas = true
+          throw failure('UNEXPECTED_SCHEMAS')
+        }
+        observed.beforeRequest?.()
+      }
       const response = await originalFetch(input, { ...init, redirect: 'error' })
       if (response.ok) observed.identity = readProviderIdentity(response.clone())
       return response
@@ -141,7 +151,7 @@ function observeFetch() {
   }
 }
 
-export async function generate({ model, temperature, maxOutputTokens, instruction, context, prompt, toolNames }) {
+export async function generate({ model, temperature, maxOutputTokens, instruction, context, prompt, toolNames, declaredTools, messages, beforeRequest }) {
   if (model !== modelId) throw failure('UNEXPECTED_MODEL', `The desktop adapter is pinned to ${modelId}.`)
   if (!Number.isFinite(temperature) || !Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1) {
     throw failure('INVALID_CONTROLS', 'MiniMax requires a finite temperature and positive integer output cap.')
@@ -157,8 +167,8 @@ export async function generate({ model, temperature, maxOutputTokens, instructio
   const request = {
     provider, model, temperature, maxTokens: maxOutputTokens,
     system: [instruction, context].filter(Boolean).join('\n\n'),
-    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-    tools: toolNames.map((name) => ({
+    messages: messages ?? [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+    tools: declaredTools ?? toolNames.map((name) => ({
       name,
       description: `Synthetic evaluation tool ${name}.`,
       parameters: { type: 'object', properties: {}, additionalProperties: false },
@@ -166,7 +176,7 @@ export async function generate({ model, temperature, maxOutputTokens, instructio
     signal: AbortSignal.timeout(60_000),
   }
   const assembler = new runtime.BlockAssembler()
-  const observed = { temperature, maxOutputTokens }
+  const observed = { temperature, maxOutputTokens, declaredTools, beforeRequest }
   const stopObserving = observeFetch()
   const startedAt = performance.now()
   let terminal
@@ -181,6 +191,7 @@ export async function generate({ model, temperature, maxOutputTokens, instructio
     stopObserving()
   }
   const clientMs = performance.now() - startedAt
+  if (observed.invalidSchemas) throw failure('UNEXPECTED_SCHEMAS')
   if (observed.invalidEndpoint) throw failure('UNEXPECTED_ENDPOINT', 'MiniMax did not use the configured request endpoint.')
   if (observed.invalidControls) throw failure('UNEXPECTED_CONTROLS', 'MiniMax did not receive the requested sampling controls.')
   if (terminal?.reason.failure) {
@@ -197,8 +208,9 @@ export async function generate({ model, temperature, maxOutputTokens, instructio
   const { inputTokens, outputTokens, totalTokens, cacheReadTokens, cacheWriteTokens } = assembler.usage ?? {}
   return {
     model: wireIdentity.model, requestedModel: model, provider, responseId: wireIdentity.id,
+    ...(declaredTools ? { assistantMessage: { role: 'assistant', source: { kind: 'model', provider: response.provider, model: response.model, replayState: terminal.replayState }, content: blocks } } : {}),
     toolCalls: calls.map((call) => call.name),
-    toolCallDetails: calls.map(({ name, arguments: args }) => ({ name, arguments: args })),
+    toolCallDetails: calls.map(({ id, name, arguments: args }) => ({ ...(declaredTools ? { id } : {}), name, arguments: args })),
     text: blocks.filter((block) => block.type === 'text').map((block) => block.text).join(''),
     inputTokens: Number.isFinite(inputTokens) ? inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) : undefined,
     outputTokens, totalTokens,

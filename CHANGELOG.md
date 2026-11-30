@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0-rc.7]
+
+- Require a preview and verified recovery point before replacing memories; select, verify, and restore a snapshot in Maintenance. JSON storage fails closed for destructive replacements.
+- In scoped budget mode, prioritize critical entries, include retrievable IDs for long matches and report budget overflow. Legacy full injection remains the default.
+- Add opt-in per-turn tool discovery with host admission checks. Measure native declarations separately from model usage.
+
 ## [0.5.0-rc.6]
 
 - Return up to five visible project choices and the total when several names or keys match. An explicit project ID selects its goal and recent progress.

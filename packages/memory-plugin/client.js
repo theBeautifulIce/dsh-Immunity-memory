@@ -81,12 +81,13 @@ window.__ModuleLoader__.load({
       let endpoint = null
       return async function call(method, params) {
         const body = { method, params: params ?? {} }
+        const recoveryWrite = ['data.import.confirm', 'backups.restore', 'backups.create'].includes(method)
         if (endpoint !== null) {
           try {
             return await postJson(endpoint, body)
           } catch (error) {
             // 只有"连不上"才允许换地址重试，避免写操作被执行两次。
-            if (error instanceof TypeError) {
+            if (error instanceof TypeError && !recoveryWrite) {
               endpoint = null
             } else {
               throw error
@@ -101,6 +102,7 @@ window.__ModuleLoader__.load({
             return value
           } catch (error) {
             lastError = error
+            if (recoveryWrite) throw error
             if (typeof error.status === 'number' && error.status < 500) {
               // 服务器明确报错（400/403/404），换地址也没用，直接抛出。
               throw error
@@ -3346,6 +3348,16 @@ window.__ModuleLoader__.load({
       const [diagnostics, setDiagnostics] = useState(boot.diagnostics ?? null)
       const [importText, setImportText] = useState('')
       const [importMode, setImportMode] = useState('merge')
+      const [preview, setPreview] = useState(null)
+      const [backups, setBackups] = useState([])
+      const [selected, setSelected] = useState('')
+      const [verified, setVerified] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const loadBackups = useCallback(async () => {
+        try { setBackups((await api('backups.list', {})).backups ?? []) }
+        catch (error) { notify(error.message, 'error') }
+      }, [api, notify])
+      useEffect(() => { loadBackups() }, [loadBackups])
 
       const loadAudit = useCallback(async () => {
         try {
@@ -3434,22 +3446,31 @@ window.__ModuleLoader__.load({
       }
 
       async function backupNow() {
+        setBusy(true)
         try {
           const value = await api('backups.create', { tag: 'manual' })
-          const name = value.backup?.name ?? value.backup?.path ?? ''
+          const name = value.name ?? value.backup?.name ?? (value.path ?? value.backup?.path ?? '').split(/[\\/]/).pop()
+          setSelected(name)
+          setVerified(null)
+          await loadBackups()
           notify(txt(`已备份：${name}`, `Backed up: ${name}`))
         } catch (error) {
           notify(error.message, 'error')
         }
+        finally { setBusy(false) }
       }
 
       // 只「有备份文件」说明不了备份能用：真的打开它读一遍，数出条目再做完整性检查。
-      async function verifyBackupNow() {
+      async function verifyBackupNow(backupName) {
+        setBusy(true)
+        setVerified(null)
         try {
-          const value = await api('backups.verify', {})
+          const value = await api('backups.verify', backupName ? { name: backupName } : {})
           const report = value.verify ?? value
           const name = report.name ?? ''
           if (report.ok === true) {
+            setSelected(report.name)
+            setVerified(report.fingerprint ? report : null)
             notify(txt(
               `备份可用：${name}（${report.items ?? 0} 条，${report.edges ?? 0} 条关联）`,
               `Backup ok: ${name} (${report.items ?? 0} items, ${report.edges ?? 0} links)`,
@@ -3463,6 +3484,23 @@ window.__ModuleLoader__.load({
         } catch (error) {
           notify(error.message, 'error')
         }
+        finally { setBusy(false) }
+      }
+
+      async function restoreSelected() {
+        if (!verified || verified.name !== selected) return
+        setBusy(true)
+        setVerified(null)
+        try {
+          await api('backups.restore', { name: selected, expected: verified.fingerprint })
+          setPreview(null)
+          notify(txt('已恢复：', 'Restored: ') + selected)
+          await loadBackups()
+          await loadAudit()
+          await loadDiagnostics()
+          await onChanged()
+        } catch (error) { notify(error.message, 'error') }
+        finally { setBusy(false) }
       }
 
       async function rebuildIndexes() {
@@ -3475,7 +3513,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function importData() {
+      async function importData(confirm = false) {
         let parsed
         try {
           parsed = JSON.parse(importText)
@@ -3483,15 +3521,21 @@ window.__ModuleLoader__.load({
           notify(txt('粘贴的内容不是合法 JSON', 'That is not valid JSON'), 'error')
           return
         }
+        setBusy(true)
         try {
-          const value = await api('data.import', { data: parsed, mode: importMode })
+          const value = await api(confirm ? 'data.import.confirm' : 'data.import.preview', { data: parsed, mode: importMode, token: confirm ? preview?.token : undefined })
+          if (!confirm) { setPreview(value); return }
+          setPreview(null)
+          await loadBackups()
           notify(txt(`导入 ${value.imported} 条（跳过 ${value.skipped}）`, `Imported ${value.imported} (skipped ${value.skipped})`))
           setImportText('')
           await loadAudit()
           await onChanged()
         } catch (error) {
+          setPreview(null)
           notify(error.message, 'error')
         }
+        finally { setBusy(false) }
       }
 
       const storage = boot.storage ?? {}
@@ -3656,11 +3700,22 @@ window.__ModuleLoader__.load({
             `${txt('文件', 'file')} ${storage.exists === true ? txt('存在', 'exists') : txt('尚未创建', 'not created yet')} · ${formatBytes(storage.bytes)} · ${storage.modifiedAt === null ? '' : formatTime(storage.modifiedAt)}`),
           h('div', { className: 'mp-toolbar' },
             h('button', { type: 'button', className: 'mp-btn', onClick: exportData }, txt('导出 JSON', 'Export JSON')),
-            h('button', { type: 'button', className: 'mp-btn', onClick: backupNow }, txt('立即备份', 'Back up now')),
-            h('button', { type: 'button', className: 'mp-btn', onClick: verifyBackupNow }, txt('校验最新备份', 'Verify latest backup')),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: backupNow }, txt('立即备份', 'Back up now')),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => verifyBackupNow() }, txt('校验最新备份', 'Verify latest backup')),
             h('button', { type: 'button', className: 'mp-btn', onClick: exportDiagnostics }, txt('导出诊断包', 'Export diagnostics')),
             h('button', { type: 'button', className: 'mp-btn', onClick: rebuildIndexes }, txt('重建索引', 'Rebuild index')),
             h('button', { type: 'button', className: 'mp-btn', onClick: loadAudit }, txt('刷新审计日志', 'Refresh audit'))),
+          h('div', { className: 'mp-toolbar' },
+            h('select', { className: 'mp-select', 'aria-label': txt('选择备份', 'Select backup'), value: selected, disabled: busy,
+              onChange: event => { setSelected(event.target.value); setVerified(null) } },
+              h('option', { value: '' }, txt('选择备份', 'Select backup')),
+              backups.map(b => h('option', { key: b.name, value: b.name }, b.name))),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy || !selected, onClick: () => verifyBackupNow(selected) }, txt('校验所选备份', 'Verify selected backup'))),
+          verified && h('div', { className: 'mp-toolbar', role: 'status' },
+            h('span', null, txt('将覆盖当前库；已校验：', 'Replace the current library with verified backup: ') + verified.name),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: restoreSelected }, txt('确认恢复', 'Confirm restore')),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => setVerified(null) }, txt('取消恢复', 'Cancel restore'))),
+          h('div', { className: 'mp-hint' }, txt('归档和过期保留记录；删除当前库条目不会擦除旧备份，旧快照按备份保留策略轮转。', 'Archived and expired records remain stored. Deletion does not erase older backups; snapshots rotate under the retention policy.')),
           h('div', { className: 'mp-list-plain' },
             audit.length === 0
               ? h('div', { className: 'mp-hint' }, txt('审计日志为空。', 'The audit log is empty.'))
@@ -3671,25 +3726,33 @@ window.__ModuleLoader__.load({
         h('div', { className: 'mp-card' },
           h('div', { className: 'mp-card-title' }, txt('导入', 'Import')),
           h('div', { className: 'mp-hint' }, txt(
-            '粘贴此前导出的 JSON。合并会保留现有条目；替换会清空与导出不重叠的条目（不可变层除外）。',
-            'Paste a previously exported JSON. Merge keeps existing entries; replace drops entries not in the file (immutable layers are kept).')),
+            '粘贴此前导出的 JSON。合并会保留现有条目；替换会清空与导出不重叠的条目（保留置顶、不可变层及外部编排条目）。',
+            'Paste a previously exported JSON. Merge keeps existing entries; replace drops entries not in the file (pinned, immutable and orchestrated entries are kept).')),
           h('textarea', {
             className: 'mp-textarea',
             rows: 5,
             placeholder: '{"format":"dsh-memory-plugin", …}',
             value: importText,
-            onChange: (event) => setImportText(event.target.value),
+            disabled: busy,
+            onChange: (event) => { setImportText(event.target.value); setPreview(null) },
           }),
           h('div', { className: 'mp-toolbar' },
             h('select', {
               className: 'mp-select',
               value: importMode,
-              onChange: (event) => setImportMode(event.target.value),
+              disabled: busy,
+              onChange: (event) => { setImportMode(event.target.value); setPreview(null) },
             },
               h('option', { value: 'merge' }, txt('合并', 'Merge')),
               h('option', { value: 'replace' }, txt('替换', 'Replace'))),
-            h('button', { type: 'button', className: 'mp-btn', disabled: importText.trim() === '', onClick: importData },
-              txt('导入', 'Import')))),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy || importText.trim() === '', onClick: () => importData(false) },
+              txt('预览导入', 'Preview import'))),
+          preview && h('div', { className: 'mp-toolbar', role: 'status' },
+            h('span', null, txt(
+              `导入 ${preview.imported} · 跳过 ${preview.skipped} · 删除 ${preview.deleted} · 保护 ${preview.protected}`,
+              `Import ${preview.imported} · skip ${preview.skipped} · delete ${preview.deleted} · protect ${preview.protected}`)),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => importData(true) }, txt('确认导入', 'Confirm import')),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => setPreview(null) }, txt('取消导入', 'Cancel import')))),
         h('div', { className: 'mp-card' },
           h('div', { className: 'mp-card-title' }, txt('诊断信息', 'Diagnostics')),
           h('div', { className: 'mp-hint' }, `${txt('版本', 'version')} ${boot.pluginVersion ?? ''} · ${txt('分层', 'layers')} ${(boot.layers ?? []).length}`),

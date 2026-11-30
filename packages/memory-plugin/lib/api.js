@@ -7,7 +7,7 @@
  *   dshmarket）都走这条路；桌面壳对 GET 的转发不可靠，所以读操作也用 POST。
  */
 import { readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import {
   DEFAULT_SETTINGS,
@@ -83,6 +83,8 @@ export const API_METHODS = [
   'pitfalls.check',
   'data.export',
   'data.import',
+  'data.import.preview',
+  'data.import.confirm',
   'health',
   'diagnostics',
   'diagnostics.bundle',
@@ -414,19 +416,18 @@ function createMethods(engineOf, context = {}) {
       const list = typeof store?.listBackups === 'function' ? await store.listBackups() : []
       return { backups: list }
     },
-    'backups.create'(params) {
+    async 'backups.create'(params) {
       if (typeof store?.backup !== 'function') throw createError('UNSUPPORTED', '当前存储引擎不支持备份')
-      return store.backup(params?.tag ?? 'manual')
+      const receipt = await store.backup(params?.tag ?? 'manual')
+      return { ...receipt, name: receipt.name || basename(receipt.path) }
     },
     async 'backups.verify'(params) {
       const name = typeof params?.name === 'string' && params.name !== '' ? params.name : undefined
-      return engine().verifyBackup(name)
+      return engine().previewRestore(name)
     },
     async 'backups.restore'(params) {
       if (typeof store?.restore !== 'function') throw createError('UNSUPPORTED', '当前存储引擎不支持恢复')
-      const result = await store.restore(String(params?.name ?? ''))
-      await engine().reload()
-      return result
+      return engine().restoreBackup(params?.name, params?.expected)
     },
     'graph.neighbors'(params) {
       const id = String(params?.id ?? '')
@@ -475,8 +476,16 @@ function createMethods(engineOf, context = {}) {
         targetId: String(params?.targetId ?? ''),
       }, 'user')
     },
+    'data.import.preview'(params) {
+      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge', { preview: true })
+    },
+    'data.import.confirm'(params) {
+      if (!params?.token) throw createError('PREVIEW_REQUIRED', '请先预览导入。')
+      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge', { token: params.token })
+    },
     async 'data.import'(params) {
-      const result = await engine().importData(params?.data ?? params ?? {}, params?.mode === 'replace' ? 'replace' : 'merge')
+      const result = await engine().importData(params?.data ?? params ?? {}, params?.mode === 'replace' ? 'replace' : 'merge',
+        { preview: params?.preview === true, token: params?.token })
       return { ...result, stats: engine().stats() }
     },
   }
@@ -547,7 +556,7 @@ async function handleRequest(req, res, methods, log, basePath, authorize) {
     return
   }
   if ((method === 'notebooks.navigation.get'
-    || /\.(?:create|update|delete|save|reset|run|apply|decide|restore|rebuild|review(?:\.batch)?|convert|resolve|record|import|tick|bulk|evidence)$/.test(method))
+    || /\.(?:create|update|delete|save|reset|run|apply|decide|restore|rebuild|review(?:\.batch)?|convert|resolve|record|import|confirm|tick|bulk|evidence)$/.test(method))
     && req.method !== 'POST') {
     sendJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: 'POST required' } })
     return

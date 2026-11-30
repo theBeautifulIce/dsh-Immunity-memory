@@ -408,6 +408,7 @@ export const DEFAULT_SETTINGS = {
   },
   tools: {
     enabled: true,
+    progressive: false,
   },
 }
 
@@ -1240,7 +1241,12 @@ export const SETTINGS_SCHEMA = [
         path: 'tools.enabled',
         type: 'boolean',
         label: { zh: '启用记忆工具', en: 'Enable memory tools' },
-        hint: { zh: '关闭后模型看不到 memory_* 工具，只能靠提示词注入。', en: 'When off, the model no longer sees the memory_* tools.' },
+        hint: { zh: '关闭后不再提供记忆工具；旧宿主须重新加载插件。', en: 'Hide all memory tools when off. Older hosts require a plugin reload.' },
+      },
+      {
+        path: 'tools.progressive', type: 'boolean',
+        label: { zh: '试验：按需加载工具', en: 'Experiment: load tools on demand' },
+        hint: { zh: '重新加载插件后生效。当前回合用 memory_discover 列出、加载或卸载工具；不支持的宿主仅保留查询。', en: 'Reload the plugin. Use memory_discover to list, load or unload a tool for this turn. Older hosts keep queries only.' },
       },
     ],
   },
