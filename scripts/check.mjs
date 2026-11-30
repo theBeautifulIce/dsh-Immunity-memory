@@ -65,11 +65,24 @@ run('审计测试', ['tests/audit.test.mjs'])
 
 run('工具测试', ['tests/tools.test.mjs'])
 
+run('结构化录入和证据测试', ['tests/records.test.mjs'])
+
+run('宿主会话增量观察测试', ['tests/capture-replay.test.mjs'])
+run('证据原文与产物复核测试', ['tests/evidence-recheck.test.mjs'])
+
+run('项目路由与遵循验证测试', ['tests/routing.test.mjs'])
+run('作用域摘要与用户意图测试', ['tests/scoped-digest.test.mjs'])
+
+run('旧库碰撞投影测试', ['tests/legacy-optimize.test.mjs'])
+run('旧库记事本实迁移测试', ['tests/notebook-migration.test.mjs'])
+
 run('检索测试', ['tests/search.test.mjs'])
 
 run('召回重排测试', ['tests/recall.test.mjs'])
 
 run('SQLite 存储测试', ['tests/sqlite.test.mjs'])
+
+run('各后端落盘往返测试', ['tests/storage-roundtrip.test.mjs'])
 
 run('日志测试', ['tests/log-file.test.mjs'])
 

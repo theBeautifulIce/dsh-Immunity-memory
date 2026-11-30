@@ -12,6 +12,7 @@ import { createStore } from '../packages/memory-plugin/lib/store.js'
 import { createEngine } from '../packages/memory-plugin/lib/engine.js'
 import { applySettingsPatch, normalizeSettings } from '../packages/memory-plugin/lib/settings.js'
 import { createAuditHook, parseAuditVerdict, summarizeUsage } from '../packages/memory-plugin/lib/audit.js'
+import { hostScope } from '../packages/memory-plugin/lib/read-scope.js'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-memory-audit-'))
 process.on('exit', () => rmSync(sandbox, { recursive: true, force: true }))
@@ -427,6 +428,61 @@ await test('更新被拒绝时 deny 文案包含新旧正文', async () => {
   assert.ok(decision.reason.includes('新正文：配置 A 已不再需要'), 'deny 文案应带待写入正文')
   assert.ok(decision.reason.includes('原内容（本次更新之前）'), 'deny 文案应标出旧内容段')
   assert.ok(decision.reason.includes('旧正文：保留关键配置 A'), 'deny 文案应带旧正文')
+})
+
+await test('启用写入审计时，事件观点可通过、拦截及在记事本内审核', async () => {
+  const execution = { sessionId: 'event-audit-session', cwd: sandbox, turnId: 1 }
+  const context = hostScope(execution, engine.getSettings())
+  await engine.observeCaptureEvents(context, { liveEvent: {
+    seq: 2, type: 'user/message', data: {
+      role: 'user', source: { kind: 'user' }, content: '林岚先在现场读取了压力值，之后比较了历史读数。',
+    },
+  } })
+  const ref = engine.capturePrompt(Date.now(), context).match(/ev_[0-9a-f-]+/iu)[0]
+  const record = { schemaVersion: 2, scope: 'project', key: 'pressure.audit', kind: 'event',
+    summary: '压力复测记录', evidenceRefs: [ref], payload: {
+      event: '压力复测', observation: '林岚读取了压力值并比较历史读数', opinion: '分两次记录能帮助复核', opinionBy: '智能体',
+    } }
+  const approved = fakeSubagents({ verdict: 'approve', confidence: 0.96, reason: '来源与观点清楚' })
+  const approve = createAuditHook({ engine, log, getSubagents: () => approved.service })
+  const created = await approve.gate({ ...execution, callId: 'approved-event', name: 'memory_write', arguments: { record } },
+    () => engine.createItem({ record }, 'agent', { context }))
+  assert.equal(created.state, 'active')
+  const prompt = approved.calls[0].request.prompt[0].text
+  assert.match(prompt, /压力复测记录/u)
+  assert.match(prompt, /分两次记录能帮助复核/u)
+  assert.match(prompt, /林岚先在现场读取了压力值/u)
+  assert.match(prompt, /opinionBy/u)
+
+  const pendingBefore = engine.auditStats().pending
+  const needsUser = fakeSubagents({ verdict: 'needs_user', confidence: 0.63, reason: '复核下次测量方案' })
+  const defer = createAuditHook({ engine, log, getSubagents: () => needsUser.service })
+  const proposed = { ...record, payload: { ...record.payload, opinion: '下次使用两个测点' } }
+  const blocked = await defer.gate({ ...execution, callId: 'pending-event', name: 'memory_update',
+    arguments: { id: created.itemId, expectedRevision: 1, record: proposed } },
+  () => assert.fail('待核验的改写不能直接生效'))
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /下次使用两个测点/u)
+  assert.match(needsUser.calls[0].request.prompt[0].text, /分两次记录能帮助复核/u)
+  assert.equal(engine.getItem(created.itemId, context).record.payload.opinion, record.payload.opinion)
+  assert.equal(engine.auditStats().pending, pendingBefore)
+  const candidate = engine.notesIndex({ notebook: 'review' }).items.find((item) => item.id === created.itemId)
+  assert.equal(candidate.record.pendingRevision.payload.opinion, proposed.payload.opinion)
+  await assert.rejects(engine.decideAuditRun(blocked.auditRunId, 'approve'), { code: 'AUDIT_STRUCTURED_REVIEW' })
+  await engine.reviewRecord(created.itemId, { action: 'adopt', reason: '核对过记录与提议', expectedRevision: 2 })
+  assert.equal(engine.getItem(created.itemId, context).record.payload.opinion, proposed.payload.opinion)
+  assert.equal(engine.getItem(created.itemId, context).record.authority, 'observation')
+
+  let attempts = 0
+  const other = { ...execution, cwd: 'outside-audit-workspace' }
+  await assert.rejects(defer.gate({ ...other, callId: 'outside-event', name: 'memory_update',
+    arguments: { id: created.itemId, expectedRevision: 3, record: proposed } }, () => {
+    attempts += 1
+    return engine.updateItem(created.itemId, { expectedRevision: 3, record: proposed }, 'agent',
+      { context: hostScope(other, engine.getSettings()) })
+  }), { code: 'SCOPE_MISMATCH' })
+  assert.equal(attempts, 1)
+  assert.equal(needsUser.calls.length, 1)
 })
 
 console.log(`\n${passed} 项通过，数据目录：${store.dir}`)

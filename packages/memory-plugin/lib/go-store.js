@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, 
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { message } from './store.js'
+import { auditSignature, duplicateItemIds, message, newAuditEntries } from './store.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = join(HERE, '..')
@@ -51,31 +51,8 @@ export function resolveDatabasePath(ctx, settings) {
 }
 
 /** 条目签名：与 sqlite 回退层保持同样的增量判断口径。 */
-function auditSignature(entry) {
-  return `${entry.at}|${entry.action}|${entry.change?.itemId ?? ''}|${entry.change?.operation ?? ''}`
-}
-
 function itemSignature(item) {
-  return [
-    item.updatedAt ?? '',
-    item.version ?? 1,
-    item.accessCount ?? 0,
-    item.status ?? '',
-    item.importance ?? 5,
-    item.layer ?? '',
-    item.ttlDays ?? '',
-    item.pinned === true ? 1 : 0,
-    item.expiresAt ?? '',
-    JSON.stringify(item.conflicts ?? []),
-    JSON.stringify(item.source ?? null),
-    item.key ?? '',
-    JSON.stringify(item.supersedes ?? []),
-    item.supersededBy ?? '',
-    item.validFrom ?? '',
-    item.validTo ?? '',
-    item.title ?? '',
-    (item.content ?? '').length,
-  ].join('|')
+  return JSON.stringify(item)
 }
 
 /**
@@ -149,13 +126,18 @@ export function createGoStore(ctx, log, getSettings) {
   let ready = null
   let closed = false
   let knownItems = new Map()
+  let quarantine = new Map()
   let knownAudit = []
+  let hydrated = false
   let knownSettings = ''
   let knownMeta = ''
   let knownCreatedAt = ''
   let lastError = null
   let governedQueue = Promise.resolve()
   let generation = 0
+  let snapshotRevision = null
+  let indexPending = false
+  let supportsScopedSearch = false
   const snapshotGenerations = new WeakMap()
 
   const serialize = (operation) => {
@@ -175,7 +157,9 @@ export function createGoStore(ctx, log, getSettings) {
     const payload = await response.json().catch(() => null)
     if (payload === null || payload.ok !== true) {
       const reason = payload?.error?.message ?? `HTTP ${response.status}`
-      throw new Error(`${path} 失败：${reason}`)
+      const error = new Error(`${path} 失败：${reason}`)
+      error.code = payload?.error?.code
+      throw error
     }
     return payload
   }
@@ -219,6 +203,7 @@ export function createGoStore(ctx, log, getSettings) {
           const handshake = JSON.parse(line)
           port = handshake.port
           serviceVersion = handshake.version
+          supportsScopedSearch = handshake.scopedSearch === true
           log('info', `Go 记忆服务已启动（pid ${handshake.pid}，port ${port}，v${serviceVersion}）`)
           resolve(true)
         } catch (error) {
@@ -292,71 +277,95 @@ export function createGoStore(ctx, log, getSettings) {
       await ensure()
       const snapshot = await request('/snapshot', {})
       const state = snapshot.state
-      knownItems = new Map((state.items ?? []).map((item) => [item.id, itemSignature(item)]))
+      indexPending = snapshot.indexPending === true
+      snapshotRevision = Number.isSafeInteger(snapshot.revision) ? snapshot.revision : null
+      const items = state.items ?? []
+      quarantine = duplicateItemIds(items)
+      knownItems = new Map(items.filter((item) => !quarantine.has(item.id)).map((item) => [item.id, itemSignature(item)]))
       knownAudit = (state.audit ?? []).map(auditSignature)
       knownSettings = JSON.stringify(state.settings ?? {})
-      knownMeta = JSON.stringify(state.meta ?? {})
+      const { legacyOptimization, ...meta } = state.meta ?? {}
+      knownMeta = JSON.stringify(meta)
       knownCreatedAt = state.createdAt ?? ''
-      snapshotGenerations.set(state, generation)
+      snapshotGenerations.set(state, { generation, revision: snapshotRevision })
       return state
     }) },
     snapshotGeneration: (state) => snapshotGenerations.get(state),
-    apply(state, loadedGeneration = snapshotGenerations.get(state)) { return serialize(async () => {
+    acceptHydratedState(state) {
+      hydrated = true
+      knownItems = new Map(state.items.map((item) => [item.id, itemSignature(item)]))
+    },
+    apply(state, loadedGeneration = snapshotGenerations.get(state), { replaceAudit = false } = {}) { return serialize(async () => {
       await ensure()
-      if (generation !== 0 && loadedGeneration !== generation) throw new Error('记忆库有新的编排写入，请重载快照')
-      const items = Array.isArray(state.items) ? state.items : []
-      const upserts = []
-      const seen = new Set()
-      for (const item of items) {
-        seen.add(item.id)
-        const signature = itemSignature(item)
-        if (knownItems.get(item.id) === signature) continue
-        upserts.push(item)
-        knownItems.set(item.id, signature)
+      if ((generation !== 0 && loadedGeneration?.generation !== generation)
+          || (loadedGeneration && loadedGeneration.revision !== snapshotRevision)) {
+        throw Object.assign(new Error('记忆库快照已经更新，请重新加载'), { code: 'REVISION_CONFLICT' })
       }
-      const deletes = []
-      for (const id of [...knownItems.keys()]) {
-        if (seen.has(id)) continue
-        deletes.push(id)
-        knownItems.delete(id)
-      }
-      for (let offset = 0; offset < upserts.length; offset += 200) {
-        await request('/items/upsert', { items: upserts.slice(offset, offset + 200) })
-      }
-      if (deletes.length > 0) await request('/items/delete', { ids: deletes })
-
+      const items = (Array.isArray(state.items) ? state.items : []).filter((item) => !quarantine.has(item.id))
+      if (duplicateItemIds(items).size > 0) throw new Error('Snapshot contains duplicate item IDs')
+      const nextItems = new Map(items.map((item) => [item.id, itemSignature(item)]))
+      const upserts = items.filter((item) => knownItems.get(item.id) !== nextItems.get(item.id))
+      const deletes = [...knownItems.keys()].filter((id) => !nextItems.has(id))
       const settings = JSON.stringify(state.settings ?? {})
-      if (settings !== knownSettings) {
-        await request('/config', { key: 'settings', value: state.settings ?? {} })
-        knownSettings = settings
-      }
-      const meta = JSON.stringify(state.meta ?? {})
-      if (meta !== knownMeta) {
-        await request('/config', { key: 'meta', value: state.meta ?? {} })
-        knownMeta = meta
-      }
-      if ((state.createdAt ?? '') !== knownCreatedAt) {
-        await request('/config', { key: 'createdAt', value: state.createdAt ?? '' })
-        knownCreatedAt = state.createdAt ?? ''
-      }
+      const { legacyOptimization, ...storedMeta } = state.meta ?? {}
+      const meta = JSON.stringify(storedMeta)
+      const createdAt = state.createdAt ?? ''
+      const config = {}
+      if (settings !== knownSettings) config.settings = state.settings ?? {}
+      if (meta !== knownMeta) config.meta = storedMeta
+      if (createdAt !== knownCreatedAt) config.createdAt = createdAt
       const audit = Array.isArray(state.audit) ? state.audit : []
       const nextAudit = audit.map(auditSignature)
       const prefixMatch = nextAudit.length >= knownAudit.length
         && knownAudit.every((entry, index) => nextAudit[index] === entry)
-      if (prefixMatch) {
-        const appended = audit.slice(knownAudit.length)
-        if (appended.length > 0) await request('/audit/append', { entries: appended })
-      } else if (audit.length > 0 || knownAudit.length > 0) {
-        await request('/audit/replace', { entries: audit })
+      const retainAuditHistory = hydrated && !replaceAudit
+      const shouldReplaceAudit = !retainAuditHistory && !prefixMatch
+      const changedAudit = retainAuditHistory ? newAuditEntries(audit, knownAudit)
+        : prefixMatch ? audit.slice(knownAudit.length) : audit
+      if (!upserts.length && !deletes.length && !Object.keys(config).length
+          && !changedAudit.length && !shouldReplaceAudit) return new Date().toISOString()
+
+      if (snapshotRevision !== null) {
+        const saved = await request('/snapshot/apply', {
+          revision: snapshotRevision, upserts, deletes, config, audit: changedAudit, replaceAudit: shouldReplaceAudit,
+        })
+        snapshotRevision = saved.revision
+        if (loadedGeneration) loadedGeneration.revision = saved.revision
+        indexPending = saved.indexPending === true
+      } else {
+        if (state.meta?.records !== undefined || upserts.some((item) => item.record)) {
+          throw Object.assign(new Error('Go 侧车需要升级才能保存增强记录'), { code: 'STORAGE_UNAVAILABLE' })
+        }
+        for (let offset = 0; offset < upserts.length; offset += 200) {
+          await request('/items/upsert', { items: upserts.slice(offset, offset + 200) })
+        }
+        if (deletes.length > 0) await request('/items/delete', { ids: deletes })
+        for (const [key, value] of Object.entries(config)) await request('/config', { key, value })
+        if (changedAudit.length || shouldReplaceAudit) {
+          if (shouldReplaceAudit && quarantine.size > 0) {
+            const previousAudit = new Set(knownAudit)
+            const additions = changedAudit.filter((entry) => !previousAudit.has(auditSignature(entry)))
+            if (additions.length > 0) await request('/audit/append', { entries: additions })
+          } else {
+            await request(shouldReplaceAudit ? '/audit/replace' : '/audit/append', { entries: changedAudit })
+          }
+        }
       }
-      knownAudit = nextAudit
+      knownItems = nextItems
+      knownSettings = settings
+      knownMeta = meta
+      knownCreatedAt = createdAt
+      knownAudit = retainAuditHistory ? [...knownAudit, ...changedAudit.map(auditSignature)] : nextAudit
       return new Date().toISOString()
     }) },
     /** 混合检索：FTS5 + 语义 + 图谱 + 融合全部在 Go 服务里完成。 */
     async search(options) {
       await ensure()
+      if (indexPending) return null
+      if (Array.isArray(options.allowedIds) && !supportsScopedSearch) return null
       const payload = {
         query: options.query,
+        allowedIds: options.allowedIds,
         limit: options.limit,
         filters: {
           layer: options.layer ?? '',
@@ -433,6 +442,7 @@ export function createGoStore(ctx, log, getSettings) {
           bytes: stat.size,
           modifiedAt: stat.mtime.toISOString(),
           service: store.service,
+          indexPending,
           fts: true,
           vectors: true,
         }

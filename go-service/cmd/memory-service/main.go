@@ -83,7 +83,7 @@ func main() {
 
 	// 握手：Node 读这一行拿到端口
 	handshake, _ := json.Marshal(map[string]any{
-		"port": actualPort, "pid": os.Getpid(), "version": Version, "db": *dbPath,
+		"port": actualPort, "pid": os.Getpid(), "version": Version, "db": *dbPath, "scopedSearch": true,
 	})
 	fmt.Println(string(handshake))
 	os.Stdout.Sync()

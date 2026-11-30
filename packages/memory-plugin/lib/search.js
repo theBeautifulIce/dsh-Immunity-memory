@@ -111,16 +111,21 @@ function createInvertedIndex() {
     if (queryTokens.size === 0) return []
     const k1 = options.k1 ?? 1.2
     const b = options.b ?? 0.75
-    const docCount = lengths.size
+    const eligible = options.eligible
+    const docCount = eligible?.size ?? lengths.size
     if (docCount === 0) return []
-    const averageLength = totalLength / docCount || 1
+    const eligibleLength = eligible === undefined ? totalLength
+      : [...eligible].reduce((sum, id) => sum + (lengths.get(id) ?? 0), 0)
+    const averageLength = eligibleLength / docCount || 1
     const scores = new Map()
     for (const token of queryTokens) {
       const bucket = postings.get(token)
       if (bucket === undefined) continue
-      const df = bucket.size
+      const df = eligible === undefined ? bucket.size
+        : [...bucket.keys()].reduce((count, id) => count + Number(eligible.has(id)), 0)
       const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5))
       for (const [id, tf] of bucket) {
+        if (eligible !== undefined && !eligible.has(id)) continue
         const length = lengths.get(id) ?? 1
         const weight = idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (length / averageLength))))
         scores.set(id, (scores.get(id) ?? 0) + weight)
@@ -178,10 +183,13 @@ export function createSearchEngine({ store, native, getSettings, log }) {
     if (db === undefined) return []
     try {
       const minWeight = options.minWeight ?? 0.5
+      const eligible = options.eligible
+      const constraint = eligible === undefined ? ''
+        : 'AND (CASE WHEN source_id = ? THEN target_id ELSE source_id END) IN (SELECT value FROM json_each(?))'
       const rows = db.prepare(
         `SELECT source_id, target_id, edge_type, weight FROM relationships
-         WHERE (source_id = ? OR target_id = ?) AND weight >= ? LIMIT ?`,
-      ).all(id, id, minWeight, options.limit ?? 64)
+         WHERE (source_id = ? OR target_id = ?) AND weight >= ? ${constraint} LIMIT ?`,
+      ).all(id, id, minWeight, ...(eligible === undefined ? [] : [id, eligible]), options.limit ?? 64)
       return rows.map((row) => ({
         id: row.source_id === id ? row.target_id : row.source_id,
         edgeType: row.edge_type,
@@ -207,6 +215,7 @@ export function createSearchEngine({ store, native, getSettings, log }) {
       status: options.status ?? null,
       notebook: options.notebook ?? null,
       tags: options.tags ?? null,
+      visibility: options.visibilityKey ?? null,
       semantic: config.retrieval?.semantic !== false,
       graph: config.retrieval?.graph !== false,
       weights: weights(),
@@ -243,7 +252,8 @@ export function createSearchEngine({ store, native, getSettings, log }) {
     }
 
     // 1) 基础索引：内存倒排 + BM25（宿主 SQLite 没有 FTS5，见文件头注释）
-    const basic = index.search(tokens, 400)
+    const eligible = new Set([...items.values()].filter(allow).map((item) => item.id))
+    const basic = index.search(tokens, 400, { eligible })
     counters.indexQueries += 1
     const fulltext = new Map()
     for (const hit of basic) {
@@ -285,12 +295,13 @@ export function createSearchEngine({ store, native, getSettings, log }) {
       const depth = Math.max(1, Math.min(3, config.retrieval?.graphDepth ?? 2))
       const minWeight = clamp(config.retrieval?.graphMinWeight ?? 0.5)
       const seen = new Set(seeds)
+      const eligibleJson = JSON.stringify([...eligible])
       let frontier = seeds.map((id) => ({ id, relevance: 1 }))
       for (let level = 0; level < depth; level += 1) {
         const next = []
         for (const node of frontier) {
-          for (const neighbor of graphNeighbors(node.id, { minWeight })) {
-            if (seen.has(neighbor.id)) continue
+          for (const neighbor of graphNeighbors(node.id, { minWeight, eligible: eligibleJson })) {
+            if (seen.has(neighbor.id) || !eligible.has(neighbor.id)) continue
             seen.add(neighbor.id)
             const relevance = node.relevance * neighbor.weight * 0.8
             if (relevance <= 0.05) continue

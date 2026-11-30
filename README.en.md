@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.26-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.6-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,20 @@
 </p>
 
 > The technical plugin id remains **`dsh-memory-plugin`**; the repository and project name is **`dsh-Immunity-memory`**. The rename only affects branding, not existing installs, config paths, or tool names.
+
+### 0.5.0-rc.6 release candidate
+
+When several projects match, scoped routing lists their names and IDs. Selecting an ID loads its goals and recent progress. Prompt ranking reuses tokens from unchanged records. Scoped routing remains opt-in. [Verification results](docs/reference/memory-0.5.0-rc.6-review.md)
+
+### 0.5.0-rc.5 release candidate
+
+RC5 adds batch review with per-item audit and retry, live source and artifact verification, and project navigation that survives a restart. Scoped routing remains opt-in. [Acceptance results](docs/reference/memory-0.5.0-rc.5-review.md)
+
+### 0.5.0-rc.3 release candidate
+
+The notebook now has seven categories. Projects, skills, assets, pitfalls, person profiles, events and perspectives, and references share one catalog. A pitfall can belong to a project while appearing once in the pitfall list. Old entries keep their IDs, provenance, and original text. Entries with free-form text open in the original-text editor.
+
+For a reviewed migration, preview the database with `node scripts/migrate-notebooks.mjs <memory.sqlite3> --reviewed <review.json>`. After closing writers, append `--apply --backup <new-backup.sqlite3>` to create and verify a backup before committing. See the [migration notes](docs/reference/memory-0.5.0-rc.3-review.md).
 
 > **New in v0.4.0**: automatic capture triggers (user correction / remember request / satisfaction or dissatisfaction / self-correction), hourly and daily review queues, a `memory_capture` tool, and code-level notebook deduplication. The agent still decides what to save, which layer, and the TTL. See the [v0.4.0 release](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/tag/v0.4.0).
 
@@ -54,7 +68,7 @@ In other words, the little context it spends buys consistency: a different sessi
 | Problem | Typical approach | Immunity |
 | --- | --- | --- |
 | Everything is forgotten after a session | Copy chat logs manually | 13 agent tools for write, search, notes index, update, capture, and consolidation |
-| Memory becomes a junk drawer | One flat list | Eight layers + four notebooks + type/layer/tag filters |
+| Memory becomes a junk drawer | One flat list | Eight layers + seven notebooks + type/layer/tag filters |
 | Retrieval is keyword-only | `LIKE` or a single vector search | FTS5 bm25 + 384-d vector cosine + graph BFS, fused |
 | Stale memories pollute context | Keep everything forever | Hard TTL, expiry archive, conflict detection, consolidation audit |
 | No idea what was injected | Opaque prompt | Injection preview, per-layer token stats, usage ledger, diff view |
@@ -66,7 +80,7 @@ In other words, the little context it spends buys consistency: a different sessi
 | Feature | Description |
 | --- | --- |
 | **Eight layers** | L0 Soul, L1 Core Thoughts, L2 Thought Flow, L3 Instincts, L4 Learned Behavior, L5 Todos, L6 Rotating Memory, L7 Situational Awareness. L0/L1/L3 are immutable by default; the agent chooses among L2/L4-L7 for mutable memories |
-| **Four notebooks** | Fragments, Daily, Asset, Pitfall. Fragments holds one-line facts (who / where / what it is called / how much); anything needing context belongs in Daily. Pitfall notes use the fixed "symptom / root cause / fix / prevention" shape and support record / search / check |
+| **Seven notebook categories** | Projects, skills, assets, pitfalls, person profiles, events and perspectives, and references. Pitfalls can record symptoms, causes, remedies, and prevention. |
 | **Index mode** | An L4/L5 entry can keep only one line in memory while the detail lives in a notebook entry linked through `refs`; injection renders the line plus a pointer `（详见：《notebook title》（id））`, referenced notebook entries are marked ★, and the full text is fetched on demand with `memory_get` |
 | **Hybrid retrieval** | FTS5 bm25 + 384-d hashed-vector cosine + graph BFS; default weights 0.4 / 0.4 / 0.2, auto-normalized and configurable |
 | **Write protection** | Minimum content length, Jaccard dedupe, immutable-layer protection (read-only for the agent, always editable by the user), L2 conflict detection; every mutable write/update must provide explicit `ttlDays`, never a silent permanent default |
@@ -150,7 +164,7 @@ Notebook entries do not live in the system prompt. Dozens of titles stacked at t
 ### 记事本目录（3 类，共 66 条）
 记事本不常驻注入，细节都在本地：先用 memory_notes 按分类或关键词列索引，拿到 id 后用 memory_get(id) 取全文。
 - pitfall 踩坑笔记（42 条）
-- daily 日常记事本（16 条）
+- event 事件观点（16 条）
 - asset 资产记事本（8 条）
 ```
 
@@ -256,7 +270,7 @@ All tools return **lossless JSON**; human formatting happens only in the UI.
 The sidebar "Memory" page includes:
 
 - **Memories**: layer list, search, filters, editor, bulk archive/pin/layer changes;
-- **Notebooks**: Memory / Daily / Asset / Pitfall, editable entries;
+- **Notebooks** group editable entries into seven categories.
 - **Pitfalls**: four-part notes with duplicate checks and search;
 - **Changes**: git-style red/green diff with time/entity/layer/operation filters;
 - **Usage**: query and result token ledger;

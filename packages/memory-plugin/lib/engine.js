@@ -13,12 +13,15 @@
  *   L4 学习行为 / L5 目标记忆 —— 可变；
  *   L6 轮转记忆 / L7 情境感知 —— 有保鲜期，过期自动清理。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import {
   LAYERS,
   LAYER_IDS,
   NOTEBOOK_IDS,
+  LEGACY_NOTEBOOK_IDS,
+  STORED_NOTEBOOK_IDS,
   TEMPLATE_LAYER_IDS,
   TEMPLATE_LAYER_META,
   activeTemplate,
@@ -34,19 +37,33 @@ import {
   promptBudget,
   sanitizeCustomTemplate,
 } from './settings.js'
-import { emptyState, message, STORE_VERSION } from './store.js'
+import { duplicateItemIds, emptyState, message, STORE_VERSION } from './store.js'
 import { nextBackoff, promptCost, reviewCostSummary } from './cost.js'
 import { createSearchEngine } from './search.js'
 import { fallbackCosineBatch, fallbackDedupe, fallbackImportance } from './fallback-math.js'
-import { estimateTokens, jaccard, searchableText, tokenize } from './text.js'
+import { estimateTokens, jaccard, tokenize } from './text.js'
+import { createDigestRanking } from './digest-ranking.js'
 import {
   CAPTURE_TRIGGERS,
   captureLabel,
+  captureSignalFromEvent,
   clipText,
+  conversationObservation,
+  sourceMessageFromEvent,
+  verifiedToolOutcomes,
   findNoteDuplicate,
   isDailyDue,
+  isDoNotRemember,
 } from './capture.js'
+import {
+  RECORD_LAYERS, RECORD_NOTEBOOKS, canReadEvidence, checkLegacyFields, checkRecordInput,
+  evidenceScope, getRecordEvidence, isDescriptiveRecord, recordAuthority, recordError, recordErrorResult,
+  recordHash, recordPayload, recordsMeta, targetScope, validateRecord,
+} from './records.js'
 import { verifyBackupFile } from './backup-verify.js'
+import { recheckSessionEvidence } from './evidence.js'
+import { canonicalWorkspace, hostScope, isUsable, noteAvailable } from './read-scope.js'
+import { assessRule, inspectAsset, renderRoute, routeContext } from './routing.js'
 
 export { jaccard, tokenize }
 
@@ -125,23 +142,67 @@ const FULL_INJECT_HARD_MAX = 100000
 // 而真正用到的那一两条仍然埋在一堆标题中间。现在提示词里只留「每本多少条」的分类目录，
 // 具体条目交给 memory_notes 工具按需拉，再用 memory_get(id) 取全文：渐进式加载。
 /** 可用的记事本条目：active/conflicted、未过期、未被去重或取代。 */
-function usableNotes(current, workspace, now = Date.now()) {
+function catalogNotebook(item) {
+  const kind = item.record?.kind
+  if (kind && Object.hasOwn(RECORD_NOTEBOOKS, kind)) return RECORD_NOTEBOOKS[kind]
+  if (item.record?.scope === 'project') return 'project'
+  if (item.migration?.retention) return null
+  if (NOTEBOOK_IDS.includes(item.migration?.category)) return item.migration.category
+  if (NOTEBOOK_IDS.includes(item.notebook)) return item.notebook
+  if (item.type === 'note') return item.workspace != null ? 'project' : 'reference'
+  return null
+}
+
+function catalogKind(item) {
+  const notebook = catalogNotebook(item)
+  return item.record?.kind ?? item.migration?.kind ?? (['asset', 'pitfall'].includes(notebook) ? notebook : null)
+}
+
+function matchesNotebook(item, notebook) {
+  if (LEGACY_NOTEBOOK_IDS.includes(notebook)) {
+    return item.notebook === notebook || item.migration?.origins?.some((entry) => entry.notebook === notebook)
+  }
+  return catalogNotebook(item) === notebook
+}
+
+function projectIdOf(item, settings) {
+  if (item.record) return item.record.projectId ?? null
+  if (item.migration) return item.migration.projectId ?? null
+  if (item.source?.scopeUnassigned) return null
+  if (item.source?.projectId && item.source.profile) return item.source.projectId
+  return hostScope({ workspace: item.workspace, profile: item.source?.profile }, settings).projectId
+}
+
+const profileOf = (item) => item.record?.profile ?? item.migration?.profile ?? item.source?.profile ?? 'default'
+
+function samePitfallOwner(left, right, active) {
+  const leftPitfall = catalogNotebook(left) === 'pitfall'
+  const rightPitfall = catalogNotebook(right) === 'pitfall'
+  if (!leftPitfall && !rightPitfall) return true
+  return leftPitfall && rightPitfall && profileOf(left) === profileOf(right)
+    && projectIdOf(left, active) === projectIdOf(right, active)
+    && left.migration?.needsReview !== true && right.migration?.needsReview !== true
+}
+
+function usableNotes(current, workspace, now = Date.now(), scope, itemMap, resolveWorkspace) {
   return current.items.filter((item) => {
-    if (item.type !== 'note') return false
+    if (item.identityAmbiguous) return false
+    if (catalogNotebook(item) === null) return false
     if (item.status !== 'active' && item.status !== 'conflicted') return false
     if (item.duplicateOf !== null && item.duplicateOf !== undefined) return false
     if (item.supersededBy !== null && item.supersededBy !== undefined) return false
     if (isExpiredItem(item, now)) return false
-    if (workspace != null && item.workspace !== null && item.workspace !== workspace) return false
+    if (scope != null && !noteAvailable(item, scope, itemMap, now, resolveWorkspace)) return false
+    if (scope == null && workspace != null && item.workspace !== null && item.workspace !== workspace) return false
     return true
   })
 }
 
 /** 被索引条目指到的记事 id：模型按指针找细节时，一眼知道该取哪一条。 */
-function referencedNoteIds(current) {
+function referencedNoteIds(current, visible = () => true) {
   const referenced = new Set()
   for (const candidate of current.items) {
-    if (candidate.type !== 'memory' || candidate.indexMode !== true) continue
+    if (candidate.type !== 'memory' || candidate.indexMode !== true || !visible(candidate)) continue
     for (const id of candidate.refs ?? []) referenced.add(id)
   }
   return referenced
@@ -151,7 +212,7 @@ function referencedNoteIds(current) {
 function notesByNotebook(notes) {
   const grouped = new Map()
   for (const note of notes) {
-    const key = note.notebook ?? 'memory'
+    const key = catalogNotebook(note)
     grouped.set(key, (grouped.get(key) ?? 0) + 1)
   }
   return grouped
@@ -165,14 +226,13 @@ function notebookName(id) {
 
 /**
  * 提示词末尾的记事本目录：只给分类与条数，不列标题。
- * 条目清单由 memory_notes 工具按需返回，模型拿到 id 再用 memory_get 取全文。
+ * 可用工具的说明由宿主按本轮可用的能力提供。
  */
-function notesIndexText(current, workspace, now) {
-  const notes = usableNotes(current, workspace, now)
+function notesIndexText(current, workspace, now, scope, itemMap, resolveWorkspace) {
+  const notes = usableNotes(current, workspace, now, scope, itemMap, resolveWorkspace)
   if (notes.length === 0) return { text: '', total: 0, groupCount: 0 }
   const grouped = notesByNotebook(notes)
-  const out = [`### 记事本目录（${grouped.size} 类，共 ${notes.length} 条）`,
-    '记事本不常驻注入，细节都在本地：先用 memory_notes 按分类或关键词列索引，拿到 id 后用 memory_get(id) 取全文；别凭印象返工。']
+  const out = [`### 记事本目录（${grouped.size} 类，共 ${notes.length} 条）`]
   const order = [...NOTEBOOK_IDS, ...[...grouped.keys()].filter((key) => !NOTEBOOK_IDS.includes(key))]
   for (const notebook of order) {
     const count = grouped.get(notebook)
@@ -247,12 +307,17 @@ function expandQueryTokens(raw) {
 }
 
 /** 新建一条记忆/记事本条目。 */
-export async function createEngine({ store, getSettings, initialSettings, log, native }) {
+export async function createEngine({ store, getSettings, initialSettings, log, native, openHostSession }) {
   const { createWriteHookRegistry } = await import('./write-hooks.js')
   const writeHooks = createWriteHookRegistry({ log })
   let state
   /** id → item 的索引，检索时避免每次重建 Map。 */
   let itemMap = new Map()
+  const structuredItems = new Map()
+  const { corpusTokens: digestCorpusTokens, scorer: digestScorer } = createDigestRanking()
+  let ambiguousItemIds = new Map()
+  let blockedLegacyIds = new Set()
+  let legacyHintBaseline = new Map()
   // 同一个候选的并发 approve/reject 只允许一个进入写库流程。
   const auditDecisionsInFlight = new Set()
 
@@ -263,35 +328,116 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   const TURN_CONTEXT_CHARS = 700
   const TURN_CONTEXT_TTL_MS = 30 * 60 * 1000
   let turnContext = { sessionId: null, entries: [], at: 0 }
+  const turnContexts = new Map()
+  const routeTraces = new Map()
+  const lastCompletedTraces = new Map()
+  const toolObservations = new Map()
+  const scopeKey = (scope) => JSON.stringify([scope.profile, scope.sessionId, scope.workspace, scope.projectId, scope.role])
 
   /** 记一条当轮上下文；同一条重复（例如同一个报错连着重试）不入队。 */
   function noteTurnContext(input) {
     const text = truncate(String(input?.text ?? '').replace(/\s+/g, ' ').trim(), TURN_CONTEXT_CHARS)
     if (text === '') return false
     const sessionId = typeof input?.sessionId === 'string' ? input.sessionId : null
-    if (sessionId !== turnContext.sessionId) turnContext = { sessionId, entries: [], at: 0 }
-    const last = turnContext.entries[turnContext.entries.length - 1]
-    if (last !== undefined && last.text === text) {
-      turnContext.at = Date.now()
+    const scope = input?.scope
+    if (scope != null && (!scope.authorized || scope.sessionId == null || scope.turnId == null)) return false
+    const key = scope == null ? null : scopeKey(scope)
+    if (key === null && sessionId !== turnContext.sessionId) turnContext = { sessionId, entries: [], at: 0 }
+    let current = key === null ? turnContext : turnContexts.get(key)
+    if (current === undefined || (scope != null && current.turnId !== scope.turnId)) {
+      current = { sessionId, turnId: scope.turnId, entries: [], userEntries: [], at: 0, userAt: 0 }
+      turnContexts.set(key, current)
+      while (turnContexts.size > 100) turnContexts.delete(turnContexts.keys().next().value)
+    }
+    const kind = input?.kind === 'tool' ? 'tool' : 'user'
+    const at = Date.now()
+    if (scope != null && kind === 'user') {
+      if (current.userEntries.at(-1) !== text) {
+        current.userEntries.push(text)
+        if (current.userEntries.length > TURN_CONTEXT_ENTRIES) current.userEntries.shift()
+      }
+      current.userAt = at
+    }
+    const last = current.entries[current.entries.length - 1]
+    if (last !== undefined && last.text === text && (scope == null || last.kind === kind)) {
+      current.at = at
       return false
     }
-    turnContext.entries.push({ text, kind: input?.kind === 'tool' ? 'tool' : 'user' })
-    const overflow = turnContext.entries.length - TURN_CONTEXT_ENTRIES
-    if (overflow > 0) turnContext.entries.splice(0, overflow)
-    turnContext.at = Date.now()
+    current.entries.push({ text, kind })
+    const overflow = current.entries.length - TURN_CONTEXT_ENTRIES
+    if (overflow > 0) current.entries.splice(0, overflow)
+    current.at = at
     return true
   }
 
   /** 当前当轮上下文的文本；为空或过期时返回空串（此时排序退回纯重要度/新近度）。 */
-  function turnContextText(now = Date.now()) {
-    if (turnContext.entries.length === 0) return ''
-    if (now - turnContext.at > TURN_CONTEXT_TTL_MS) return ''
-    return turnContext.entries.map((entry) => entry.text).join(' ')
+  function turnContextText(now = Date.now(), scope, userOnly = false) {
+    const current = scope == null ? turnContext : turnContexts.get(scopeKey(scope))
+    if (current === undefined) return ''
+    if (scope != null && (scope.turnId == null || current.turnId !== scope.turnId)) return ''
+    if (userOnly && scope != null) {
+      return now - current.userAt > TURN_CONTEXT_TTL_MS ? '' : current.userEntries.join(' ')
+    }
+    return now - current.at > TURN_CONTEXT_TTL_MS ? '' : current.entries.map((entry) => entry.text).join(' ')
+  }
+
+  function clearTurnContext(scope) {
+    turnContexts.delete(scopeKey(scope))
+  }
+
+  function observeToolOutcome(scope, name, succeeded, callId) {
+    if (!scope.authorized || scope.turnId == null || typeof name !== 'string') return
+    const key = scopeKey(scope)
+    let entry = toolObservations.get(key)
+    if (entry?.turnId !== scope.turnId) {
+      entry = { turnId: scope.turnId, events: [] }
+      toolObservations.set(key, entry)
+      while (toolObservations.size > 100) toolObservations.delete(toolObservations.keys().next().value)
+    }
+    if (entry.events.length < 200 && !entry.events.some((item) => callId != null && item.callId === callId)) {
+      entry.events.push({ name, succeeded: succeeded === true, callId })
+    }
+  }
+
+  function adherenceFor(result, scope, complete = false) {
+    const observed = toolObservations.get(scopeKey(scope))
+    const events = observed?.turnId === scope.turnId ? observed.events : []
+    const config = settings().enhancement.ruleVerifiers
+    const applicable = new Set(result.trace.applicable ?? [])
+    return [
+      ...result.rules.map((item) => applicable.has(item.id)
+        ? assessRule(item, config.find((entry) => entry.itemId === item.id && entry.revision === item.revision), events, scope, complete)
+        : { id: item.id, revision: item.revision, outcome: 'not-applicable' }),
+      ...result.trace.overridden.map(({ id, revision }) => ({ id, revision, outcome: 'overridden' })),
+    ]
+  }
+
+  function finishTurnContext(scope) {
+    const key = scopeKey(scope)
+    const trace = routeTraces.get(key)
+    if (trace?.route != null) {
+      const applied = new Set((trace.shadow ?? trace).included.map((entry) => entry.id))
+      const adherence = adherenceFor({
+        ...trace.route, rules: trace.route.rules.filter((item) => applied.has(item.id)),
+      }, { ...scope, turnId: trace.turnId }, true)
+      if (!trace.shadow) trace.adherence = adherence
+      delete trace.route
+      const { promptText, captureAdmission, ...completed } = trace
+      lastCompletedTraces.set(key, clone(completed))
+      while (lastCompletedTraces.size > 100) lastCompletedTraces.delete(lastCompletedTraces.keys().next().value)
+    }
+    toolObservations.delete(key)
+    clearTurnContext(scope)
+  }
+
+  function confirmPromptDelivery(scope, text) {
+    const trace = routeTraces.get(scopeKey(scope))
+    if (trace?.turnId === scope.turnId && trace.promptText && String(text).includes(trace.promptText)) trace.delivery = 'observed'
   }
 
   // 设置归属：存档里有就以存档为准（用户在设置页改的），否则用行配置里的初始值。
   const fallbackSettings = () => normalizeSettings(initialSettings ?? getSettings?.() ?? {})
-  const settings = () => normalizeSettings(state?.settings ?? fallbackSettings())
+  const settings = () => state?.settings ?? fallbackSettings()
 
   // 检索层：FTS5 / 倒排 + 语义 + 图谱 + 融合
   // 原生核心缺失时用纯 JS 兜底：功能一致，只是批量计算慢一些。
@@ -352,21 +498,29 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   }
   const reindexAll = () => {
     itemMap = new Map((state?.items ?? []).map((item) => [item.id, item]))
+    structuredItems.clear()
+    for (const [id, item] of itemMap) if (item.record) structuredItems.set(id, item)
     searchEngine.rebuild(state?.items ?? [])
   }
   const indexItem = (item) => {
     if (item === undefined) return
     itemMap.set(item.id, item)
+    if (item.record) structuredItems.set(item.id, item)
+    else structuredItems.delete(item.id)
     searchEngine.upsert(item)
   }
   const unindexItem = (id) => {
     itemMap.delete(id)
+    structuredItems.delete(id)
     searchEngine.remove(id)
   }
 
   /** 读取并修复磁盘上的状态。 */
   function hydrate(raw) {
     const base = emptyState(settings())
+    ambiguousItemIds = duplicateItemIds(raw?.items)
+    blockedLegacyIds = new Set()
+    legacyHintBaseline = new Map()
     if (raw === null || typeof raw !== 'object') return base
     const next = {
       version: STORE_VERSION,
@@ -380,15 +534,24 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     next.meta.audit = normalizeAuditStore(next.meta.audit)
     next.meta.capture = normalizeCaptureStore(next.meta.capture)
     const items = Array.isArray(raw.items) ? raw.items : []
-    const seen = new Set()
+    const hintedIds = new Set((next.meta.legacyOptimization?.entries ?? []).map((entry) => entry.itemId))
     for (const candidate of items) {
+      if (ambiguousItemIds.has(candidate?.id)) {
+        if (isProtectedLegacyReview(candidate)) blockedLegacyIds.add(candidate.id)
+        continue
+      }
       const item = normalizeItem(candidate)
       if (item === undefined) continue
-      if (seen.has(item.id)) item.id = newId()
-      seen.add(item.id)
+      if (typeof candidate.id === 'string' && candidate.id !== '') item.id = candidate.id
+      if (hintedIds.has(item.id)) legacyHintBaseline.set(item.id, [item.title, item.content, item.version])
       next.items.push(item)
     }
     const audit = Array.isArray(raw.audit) ? raw.audit : []
+    for (const entry of audit) {
+      const change = entry?.change
+      if (change && (change.before?.pinned === true || change.after?.pinned === true
+        || /^consolidat/.test(change.operation))) blockedLegacyIds.add(change.itemId)
+    }
     next.audit = audit
       .filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.action === 'string')
       .slice(-MAX_CHANGE_AUDIT)
@@ -400,17 +563,29 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   // 远程存储（Go 服务）走 load/apply；本地回退走 read/write。
   const remote = typeof store.load === 'function' && typeof store.apply === 'function'
   const snapshotGenerations = new WeakMap()
+  let loadingState
 
   /** 首次加载：远程存储是异步的（HTTP 到 Go 服务）。 */
+  async function loadPersistedState() {
+    if (!loadingState) {
+      loadingState = (async () => {
+        const raw = remote ? await store.load() : store.read()
+        state = hydrate(raw)
+        store.acceptHydratedState?.(state)
+        if (store.snapshotGeneration) snapshotGenerations.set(state, store.snapshotGeneration(raw))
+        reindexAll()
+        await refreshManualEdges()
+      })().finally(() => { loadingState = undefined })
+    }
+    return loadingState
+  }
+
   async function ensureLoaded() {
     if (state === undefined) {
-      const raw = remote ? await store.load() : store.read()
-      state = hydrate(raw)
-      if (store.snapshotGeneration) snapshotGenerations.set(state, store.snapshotGeneration(raw))
+      await loadPersistedState()
       const backfilled = backfillLegacyTtl(state, settings())
-      reindexAll()
-      await refreshManualEdges()
       if (backfilled > 0) {
+        reindexAll()
         audit('ttl.backfill', `${backfilled} 条可修改层记忆补全保鲜期`, 'system')
         await persist()
       }
@@ -428,18 +603,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const defaultDays = Math.max(1, Math.round(Number(active.write.defaultTtlDays) || 30))
     let changed = 0
     for (const item of current.items) {
-      if (item.type !== 'memory') continue
+      if (item.type !== 'memory' || item.pinned || item.source?.orchestra || item.id.startsWith('orch_')) continue
       const info = layerInfo(item.layer)
+      if (info.immutable) continue
       let touched = false
-      if (info.immutable) {
-        if (item.ttlDays !== null || item.expiresAt !== null) {
-          item.ttlDays = null
-          item.expiresAt = null
-          touched = true
-        }
-        if (touched) changed += 1
-        continue
-      }
       if (item.ttlDays === null || item.ttlDays === undefined) {
         const expires = Date.parse(item.expiresAt ?? '')
         item.ttlDays = Number.isFinite(expires)
@@ -492,12 +659,602 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     return state
   }
 
+  function invalidateLoadedState() {
+    state = undefined
+    itemMap.clear()
+    structuredItems.clear()
+    routeTraces.clear()
+    lastCompletedTraces.clear()
+  }
+
   /** 落盘：远程存储按行签名增量同步，本地存储整体写入。 */
-  async function persist() {
+  async function persist(options) {
     const current = currentState()
     current.updatedAt = new Date().toISOString()
-    if (remote) return store.apply(current, snapshotGenerations.get(current))
-    return store.write(current)
+    try {
+      if (remote) return await store.apply(current, snapshotGenerations.get(current), options)
+      return await store.write(current, options)
+    } catch (error) {
+      invalidateLoadedState()
+      try {
+        await loadPersistedState()
+      } catch (reloadError) {
+        log('warn', `写入失败后无法重新加载：${message(reloadError)}`)
+      }
+      throw error
+    }
+  }
+
+  let recordWrites = Promise.resolve()
+  const writeContext = new AsyncLocalStorage()
+  function serializeRecordWrite(operation) {
+    if (writeContext.getStore()?.active) return Promise.resolve().then(operation)
+    const result = recordWrites.then(async () => {
+      const permit = { active: true }
+      try {
+        return await writeContext.run(permit, operation)
+      } finally {
+        permit.active = false
+      }
+    })
+    recordWrites = result.catch(() => {})
+    return result
+  }
+
+  async function commitRecordState(previous, next) {
+    next.updatedAt = new Date().toISOString()
+    try {
+      if (remote) {
+        await store.apply(next, snapshotGenerations.get(previous))
+        if (store.snapshotGeneration) {
+          snapshotGenerations.set(next, store.snapshotGeneration(next) ?? store.snapshotGeneration(previous))
+        }
+      } else {
+        await store.write(next)
+      }
+    } catch (error) {
+      if (/conflict|generation|stale/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) {
+        invalidateLoadedState()
+        await loadPersistedState()
+        throw recordError('REVISION_CONFLICT', '/expectedRevision', '存储版本已变更，请刷新后重试', true)
+      }
+      throw recordError('PERSIST_FAILED', '', '记录保存失败，可用相同幂等键重试', true)
+    }
+    state = next
+    reindexAll()
+  }
+
+  function strictRecords() {
+    return settings().enhancement?.mode === 'scoped' || settings().enhancement?.strict === true
+  }
+
+  function requireRecord(input, actor, options) {
+    if (actor === 'agent' && options.specialized !== true
+      && (strictRecords() || ['persona', 'event'].includes(input.notebook))) {
+      throw recordError('SCHEMA_INVALID', '/record', '此入口要求结构化 record')
+    }
+    checkLegacyFields(input)
+  }
+
+  function scopedLegacyInput(input, context, update = false) {
+    const workspace = normalizeWorkspace(context.workspace)
+    if (input.workspace !== undefined && normalizeWorkspace(input.workspace) !== workspace) {
+      throw recordError('SCOPE_MISMATCH', '/workspace', '写入的工作区必须与宿主一致')
+    }
+    const { workspace: _workspace, ...rest } = input
+    return {
+      ...rest,
+      ...(update ? {} : { workspace, sessionId: context.sessionId }),
+      turn: Number.isInteger(context.turnId) ? context.turnId : input.turn,
+    }
+  }
+
+  function assertLegacyTarget(item, context) {
+    if (item.record || item.source?.orchestra) throw recordError('READ_ONLY', '/id', '此记录需要使用专用管理入口')
+    if (context && strictRecords() && (!context.authorized || item.workspace === null || item.source?.scopeUnassigned)) {
+      throw recordError('SCOPE_MISMATCH', '/id', '缺少可变更此旧条目的项目授权')
+    }
+    if (context && (item.migration || (item.source?.projectId && item.source.profile))) {
+      if (!noteAvailable(item, context, itemMap)) {
+        throw recordError('SCOPE_MISMATCH', '/id', '条目不在此次授权的项目内')
+      }
+      return
+    }
+    if (context && item.workspace !== null && item.workspace !== normalizeWorkspace(context.workspace)) {
+      throw recordError('SCOPE_MISMATCH', '/id', '条目不在此次授权的工作区内')
+    }
+  }
+
+  function appendRecordAudit(state, operation, item, actor, at, review = null) {
+    if (state.settings.privacy.auditLog === false) return
+    const batch = review ? ` · batch ${review.batchId} · expected r${review.expectedRevision}` : ''
+    state.audit.push({ action: operation, detail: `${item.id} · ${item.record.revision}${batch}`, actor, at })
+    state.audit = state.audit.slice(-MAX_CHANGE_AUDIT)
+  }
+
+  function recordSnapshot(item) {
+    const { history, pendingRevision, ...record } = item.record
+    return { ...clone(record), itemStatus: item.status, layer: item.layer, ttlDays: item.ttlDays, expiresAt: item.expiresAt }
+  }
+
+  function buildRecordItem(previous, record, input, actor, context, source, at) {
+    const layer = input.layer ?? (record.scope === 'session' ? 'L7' : RECORD_LAYERS[record.kind] ?? 'L4')
+    try {
+      normalizeLayer(layer)
+      // Structured ordinary writes cannot open protected v1 layers.
+      assertLayerWritable(settings(), layer, 'agent')
+    } catch (error) {
+      throw recordError(error.code ?? 'INVALID_LAYER', '/layer', error.message)
+    }
+    const notebook = RECORD_NOTEBOOKS[record.kind] ?? null
+    const ttlDays = notebook === null ? input.ttlDays : null
+    const workspace = record.scope === 'global' ? null : normalizeWorkspace(context.workspace)
+    const item = normalizeItem({
+      ...previous,
+      id: previous?.id ?? newId(),
+      layer,
+      type: notebook === null ? 'memory' : 'note',
+      notebook: notebook ?? (record.scope === 'project' ? 'project' : null),
+      title: record.summary,
+      content: `${record.summary}\n${JSON.stringify(record.payload, null, 2)}`,
+      key: null,
+      workspace,
+      source: {
+        kind: actor === 'user' ? 'user' : 'agent',
+        workspace,
+        quote: source.quote,
+        rationale: record.rationale,
+        profile: record.profile,
+        projectId: record.projectId,
+        role: actor,
+        sessionId: record.sessionId,
+        turn: record.turnId,
+      },
+      status: record.state === 'active' ? 'active' : 'archived',
+      ttlDays,
+      expiresAt: ttlDays === null ? null : new Date(Date.parse(at) + ttlDays * 86400000).toISOString(),
+      validFrom: at,
+      validTo: null,
+      createdAt: previous?.createdAt ?? at,
+      updatedAt: at,
+      version: record.revision,
+      record,
+    })
+    return item
+  }
+
+  function findRecordParent(items, record, scope) {
+    if (record.kind !== 'process') return null
+    const parent = items.find((item) => item.record?.kind === 'project'
+      && item.record?.scopeId === scope.scopeId && item.record?.key === record.payload.parentKey)
+    if (parent && parent.status === 'active' && parent.record.state === 'active' && parent.record.payload.status !== 'archived') return parent.id
+    throw recordError('PARENT_INVALID', '/record/payload/parentKey', '父项目不存在、尚未采纳或已归档')
+  }
+
+  const descriptiveSources = new Map()
+
+  function observationKey(context) {
+    return recordHash([context.profile, context.sessionId, context.projectId ?? null])
+  }
+
+  function currentDescriptiveSources(context) {
+    return (descriptiveSources.get(observationKey(context)) ?? [])
+      .filter((entry) => entry.turnId === (context.turnId ?? null))
+  }
+
+  function rememberDescriptiveSource(event, context) {
+    const observed = conversationObservation(event)
+    if (!observed || !context.sessionId || context.writeAuthorized !== true) return
+    const key = observationKey(context)
+    const recent = descriptiveSources.get(key) ?? []
+    const existing = recent.find((source) => source.eventId === observed.eventId)
+    if (existing && (existing.turnId != null || context.turnId == null)) return
+    const evidence = {
+      ref: existing?.ref ?? `ev_${randomUUID()}`, role: 'user', actor: 'user', descriptiveOnly: true,
+      sessionId: context.sessionId, turnId: context.turnId ?? null, profile: context.profile,
+      projectId: context.projectId ?? null, workspace: context.workspace ?? null,
+      eventId: observed.eventId, seq: observed.sequence, quote: observed.text.slice(0, 2000),
+      hash: recordHash(observed.text), at: new Date().toISOString(), global: false, verification: 'verified',
+    }
+    descriptiveSources.delete(key)
+    descriptiveSources.set(key, [...recent.filter((source) => source.eventId !== observed.eventId), evidence]
+      .sort((a, b) => a.seq - b.seq).slice(-3))
+    while (descriptiveSources.size > 100) descriptiveSources.delete(descriptiveSources.keys().next().value)
+  }
+
+  function sameIdentity(record, shape, scope, parentItemId) {
+    return record?.scopeId === scope.scopeId && record.kind === shape.kind
+      && record.key === shape.key && record.parentItemId === parentItemId
+  }
+
+  async function writeRecord(input, id, actor, context, batch) {
+    const previous = await ensureLoaded()
+    assertEnabled(settings())
+    const updating = id !== null
+    const converting = batch?.convertLegacy === true
+    const expectedRevision = input.expectedRevision
+    const submitted = checkRecordInput(input, updating)
+    const requestedScope = targetScope(submitted, context)
+    const mutationId = batch?.mutationId ?? context.toolCallId ?? input.mutationId ?? randomUUID()
+    const mutationKey = recordHash([actor, requestedScope.scopeId, context.sessionId, mutationId])
+    const submittedHash = recordHash({ id, converting, input: { ...input, mutationId: undefined },
+      ...(batch?.auditCandidate && { auditCandidate: true }) })
+    const replay = previous.meta.records?.mutations?.[mutationKey]
+    if (replay && replay.hash !== submittedHash) {
+      throw recordError('IDEMPOTENCY_CONFLICT', '/mutationId', '幂等键已绑定其他提交')
+    }
+    if (replay) return { ...clone(replay.receipt), outcome: 'replayed' }
+
+    const found = updating ? previous.items.find((item) => item.id === id) : undefined
+    if (updating && !converting && found?.record?.scopeId !== requestedScope.scopeId) {
+      throw recordError('SCOPE_MISMATCH', '/id', '记录不在此次授权的作用域内')
+    }
+    if (converting && (!found || ambiguousItemIds.has(id) || blockedLegacyIds.has(id) || isProtectedLegacyReview(found)
+      || found.type !== 'note' || actor !== 'user' || context.role !== 'user')) {
+      throw recordError('READ_ONLY', '/id', '只允许人工转换未锁定的普通旧笔记')
+    }
+    if (converting && submitted.scope !== 'project') throw recordError('SCOPE_MISMATCH', '/record/scope', '旧笔记转换需要明确指定项目')
+    if (converting && found.workspace && found.workspace !== normalizeWorkspace(context.workspace)) {
+      throw recordError('SCOPE_MISMATCH', '/id', '旧笔记属于其他工作区')
+    }
+    const hook = await writeHooks.runBefore({
+      action: updating ? 'update' : 'create', input: clone(input), target: found ? clone(found) : null, actor,
+    })
+    if (!hook.allowed) throw recordError('WRITE_BLOCKED', '/record', hook.reason)
+    input = hook.input
+    const shape = checkRecordInput(input, updating)
+    if (batch?.auditCandidate && !isDescriptiveRecord(shape)) {
+      throw recordError('SCHEMA_INVALID', '/record/kind', '该审计候选需要描述性记录')
+    }
+    const scope = targetScope(shape, context)
+    if (scope.scopeId !== requestedScope.scopeId) {
+      throw recordError('SCOPE_MISMATCH', '/record/scope', 'Hook 不可改变宿主授权的作用域')
+    }
+    if (updating && input.expectedRevision !== expectedRevision) {
+      throw recordError('REVISION_CONFLICT', '/expectedRevision', 'Hook 不可改变提交的修订号', true)
+    }
+    const draft = clone(previous)
+    const meta = recordsMeta(draft)
+    const source = await evidenceForRecord(input, shape, meta.evidence, context)
+    for (const entry of source.sources) meta.evidence[entry.ref] ??= entry
+    const parentItemId = findRecordParent(draft.items, shape, scope)
+    if (converting && (!RECORD_NOTEBOOKS[shape.kind] || draft.items.some((item) => sameIdentity(item.record, shape, scope, parentItemId)))) {
+      throw recordError('REVISION_CONFLICT', '/record/key', '转换目标须为尚未使用的记事本类型和键', true)
+    }
+    let index = updating ? draft.items.findIndex((item) => item.id === id)
+      : draft.items.findIndex((item) => sameIdentity(item.record, shape, scope, parentItemId))
+    const old = draft.items[index]
+    const latest = old?.record?.pendingRevision ?? old?.record
+    const hash = recordHash([shape, input.layer ?? null, input.ttlDays ?? null, input.quote ?? null, input.rationale ?? null])
+    if (!updating && latest?.hash === hash) {
+      const receipt = { outcome: latest.state, state: latest.state, itemId: old.id, revision: latest.revision, mutationId, errors: [] }
+      meta.mutations[mutationKey] = { hash: submittedHash, receipt }
+      if (batch?.pendingId) savePendingReceipt(draft, batch, receipt)
+      await commitRecordState(previous, draft)
+      return { ...receipt, outcome: 'replayed' }
+    }
+    if (updating && !converting && !sameIdentity(old?.record, shape, scope, parentItemId)) {
+      throw recordError('SCOPE_MISMATCH', '/record/key', '变更记录身份需要显式迁移')
+    }
+    if ((!updating && old) || (updating && (converting ? old.version : latest?.revision) !== input.expectedRevision)) {
+      throw recordError('REVISION_CONFLICT', '/expectedRevision', '记录已存在或修订已变化，请刷新后更新', true)
+    }
+    const at = new Date().toISOString()
+    const next = {
+      ...clone(shape), ...scope, ...recordAuthority(shape, source.sources), parentItemId,
+      revision: (latest?.revision ?? (converting ? old.version : 0)) + 1, hash, rationale: input.rationale ?? null,
+      actor, at, history: old?.record?.history ?? [],
+    }
+    if (old?.record) next.history = [...next.history, ...(latest !== old.record ? [clone(latest)] : []), recordSnapshot(old)]
+    if (converting) {
+      next.history = [{ revision: old.version, legacy: clone(old) }]
+      next.state = 'candidate'
+      next.authority = 'proposal'
+    }
+    if (batch?.auditCandidate) {
+      next.state = 'candidate'
+      next.authority = 'observation'
+    }
+    if (old?.record && ['revoked', 'rejected'].includes(old.record.state)
+      && !source.sources.some((entry) => entry.verification === 'verified' && Date.parse(entry.at) > Date.parse(old.record.at))) {
+      next.state = 'candidate'
+      next.authority = 'proposal'
+    }
+    const prepared = buildRecordItem(old, next, input, actor, context, source, at)
+    let stored = prepared
+    if (old?.record?.state === 'active' && isUsable(old) && next.state === 'candidate') {
+      const { history, ...candidate } = next
+      stored = { ...old, record: { ...old.record, pendingRevision: { ...candidate, layer: prepared.layer, ttlDays: prepared.ttlDays, quote: source.quote } } }
+    }
+    if (index < 0) index = draft.items.length
+    draft.items[index] = stored
+    const receipt = { outcome: next.state, state: next.state, itemId: stored.id, revision: next.revision, mutationId, errors: [] }
+    meta.mutations[mutationKey] = { hash: submittedHash, receipt }
+    if (batch?.pendingId) savePendingReceipt(draft, batch, receipt)
+    draft.meta.writes = (draft.meta.writes ?? 0) + 1
+    appendRecordAudit(draft, updating ? 'record.update' : 'record.create', stored, actor, at)
+    await commitRecordState(previous, draft)
+    return { ...receipt, after: { action: updating ? 'update' : 'create', actor, input, before: found ?? null, item: decorate(stored) } }
+  }
+
+  async function evidenceForRecord(input, shape, stored, context) {
+    const ephemeral = isDescriptiveRecord(shape) ? currentDescriptiveSources(context) : []
+    const evidence = { ...Object.fromEntries(ephemeral.map((entry) => [entry.ref, entry])), ...stored }
+    // Check permissions first, before opening any session or artifact.
+    getRecordEvidence({ ...input, quote: undefined }, shape, evidence, context)
+    if (openHostSession || shape.evidenceRefs.some((ref) => evidence[ref]?.artifact)) {
+      await Promise.all(shape.evidenceRefs.map(async (ref) => {
+        const { recheck, ...verified } = await recheckEvidence(evidence[ref], context, shape)
+        evidence[ref] = verified
+      }))
+    }
+    return getRecordEvidence(input, shape, evidence, context)
+  }
+
+  async function descriptiveAuditPreview(input, id, context) {
+    const shape = checkRecordInput(input, id !== null)
+    if (!isDescriptiveRecord(shape)) throw recordError('SCHEMA_INVALID', '/record/kind', '未知观察类型')
+    const scope = targetScope(shape, context)
+    const previous = id === null ? null : itemMap.get(id)
+    if (id !== null && !sameIdentity(previous?.record, shape, scope, null)) {
+      throw recordError('SCOPE_MISMATCH', '/id', '记录不在此次授权的作用域内')
+    }
+    const source = await evidenceForRecord(input, shape, currentState().meta.records?.evidence, context)
+    return { before: previous == null ? null : decorateVisible(previous, context), sourceQuote: source.quote }
+  }
+
+  function artifactVerifier(item, config, source) {
+    const revision = item?.record?.revision
+    if (!isUsable(item ?? {}) || !['rule', 'preference', 'decision'].includes(item.record?.kind)
+      || item.record.scope !== 'project' || item.record.state !== 'active'
+      || item.record.verification !== 'verified' || !['user', 'reviewer'].includes(item.record.authority)) return undefined
+    return config.find((entry) => entry.artifact && entry.itemId === item.id && entry.revision === revision
+      && (source == null || (source.revision === revision && source.verifier === entry.version
+        && source.path === entry.artifact.path && source.sha256 === entry.artifact.sha256
+        && source.sequenceHash === recordHash(entry.sequence))))
+  }
+
+  function artifactSnapshot(verifier, scope, excerpt = false) {
+    return inspectAsset({ id: verifier.itemId, layer: 'L4', record: { revision: verifier.revision, payload: {
+      locatorKind: 'repo_path', locator: verifier.artifact.path, versionHint: verifier.artifact.sha256, inputs: [],
+    } } }, scope, {}, { excerpt })
+  }
+
+  async function recheckEvidence(source, scope, record) {
+    let checked
+    if (source.actor === 'reviewer' || source.role === 'import') return { ...source, recheck: 'not-applicable' }
+    if ((scope != null && (source.profile !== scope.profile || (source.projectId ?? null) !== (scope.projectId ?? null)))
+      || (scope == null && record && (source.profile !== record.profile
+        || (record.scope !== 'global' && (source.projectId ?? null) !== (record.projectId ?? null))))) {
+      checked = { recheck: 'unavailable', quote: '' }
+    } else if (source.role === 'artifact') {
+      const artifact = source.artifact
+      const item = artifact && itemMap.get(artifact.ruleId)
+      const bound = hostScope({ workspace: source.workspace, projectId: source.projectId, profile: source.profile }, settings())
+      const verifier = artifact && artifactVerifier(item, settings().enhancement.ruleVerifiers, artifact)
+      if (!bound.authorized || bound.projectId !== source.projectId || item?.record?.projectId !== source.projectId
+        || item?.record?.profile !== source.profile || !verifier) checked = { recheck: artifact ? 'changed' : 'unavailable' }
+      else {
+        const result = artifactSnapshot(verifier, bound)
+        checked = { recheck: { verified: 'verified', stale: 'changed', missing: 'missing' }[result.status] ?? 'unavailable' }
+      }
+    } else {
+      checked = await recheckSessionEvidence(source, openHostSession)
+    }
+    const verification = checked.recheck === 'verified' ? 'verified'
+      : ['missing', 'changed'].includes(checked.recheck) ? 'stale' : 'unknown'
+    return { ...source, ...checked, verification }
+  }
+
+  async function stageDescriptiveAudit(input, id, context) {
+    return withRecordHooks(await serializeRecordWrite(() => writeRecord(input, id, 'agent', context, { auditCandidate: true })))
+  }
+
+  async function withRecordHooks(result) {
+    const { after, ...receipt } = result
+    if (after) await writeHooks.runAfter(after)
+    return receipt
+  }
+
+  function savePendingReceipt(draft, batch, receipt) {
+    const entry = draft.meta.capture.pending.find((entry) => entry.id === batch.pendingId)
+    if (entry) {
+      entry.entries ??= {}
+      entry.entries[batch.entryKey] = { hash: batch.hash, receipt: clone(receipt) }
+    }
+  }
+
+  function resolveRecordEvidence(refs, context, descriptive = false) {
+    const index = currentState().meta.records?.evidence ?? {}
+    const evidence = []
+    const missingEvidence = []
+    for (const ref of Array.isArray(refs) ? refs : []) {
+      const source = Object.hasOwn(index, ref) ? index[ref] : undefined
+      if (source && canReadEvidence(source, context, descriptive)) {
+        evidence.push(clone(source))
+        if (source.verification !== 'verified') missingEvidence.push({ ref, reason: source.verification })
+      } else {
+        missingEvidence.push({ ref, reason: 'unavailable' })
+      }
+    }
+    return { evidence, missingEvidence }
+  }
+
+  function recordCandidates({ limit = 100, offset = 0 } = {}) {
+    const start = clampInt(offset, 0, Number.MAX_SAFE_INTEGER, 0)
+    return currentState().items.filter((item) => item.record?.state === 'candidate' || item.record?.pendingRevision)
+      .slice(start, start + clampInt(limit, 1, 200, 100)).map(decorate)
+  }
+
+  function issueReviewEvidence({ quote, context, reason } = {}) {
+    return serializeRecordWrite(async () => {
+      if (context?.role !== 'user' || context.writeAuthorized !== true || !context.sessionId
+        || typeof quote !== 'string' || !quote.trim() || quote.length > 2000
+        || typeof reason !== 'string' || !reason.trim()) {
+        throw recordError('EVIDENCE_INVALID', '/quote', '人工存证需要主管身份、原话和理由')
+      }
+      const previous = await ensureLoaded()
+      const draft = clone(previous)
+      const evidenceRef = `ev_${randomUUID()}`
+      recordsMeta(draft).evidence[evidenceRef] = {
+        ref: evidenceRef, role: 'user', actor: 'reviewer', sessionId: context.sessionId, turnId: context.turnId ?? null,
+        projectId: context.projectId ?? null, profile: context.profile, workspace: normalizeWorkspace(context.workspace),
+        quote, hash: recordHash(quote), global: evidenceScope(quote, 'user'),
+        at: new Date().toISOString(), reviewReason: reason.trim().slice(0, 2000), verification: 'verified',
+      }
+      await commitRecordState(previous, draft)
+      return { evidenceRef }
+    })
+  }
+
+  function reviewRecord(id, input = {}, actor = 'user', batch = null) {
+    return serializeRecordWrite(async () => {
+      if (actor !== 'user') throw recordError('WRITE_FORBIDDEN', '/id', '审核需要管理员授权')
+      const previous = await ensureLoaded()
+      const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 2000) : ''
+      const batchKey = batch && recordHash(['review.batch', actor, batch.batchId])
+      const batchHash = batch && recordHash([input.action, reason])
+      const mutationKey = batch && recordHash(['review.item', actor, batch.batchId, id])
+      const mutationHash = batch && recordHash([batchHash, input.expectedRevision, batch.scopeId, input.checksPassed === true])
+      const mutations = previous.meta.records?.mutations
+      if (batch && mutations?.[batchKey]?.hash && mutations[batchKey].hash !== batchHash) {
+        throw recordError('IDEMPOTENCY_CONFLICT', '/batchId', '批次标识已用于其他审核动作或理由')
+      }
+      const replay = batch && mutations?.[mutationKey]
+      if (replay) {
+        if (replay.hash !== mutationHash) {
+          throw recordError('IDEMPOTENCY_CONFLICT', '/entries', '已提交的审核条目参数发生变化，请新建批次')
+        }
+        return { ...clone(replay.receipt), outcome: 'replayed' }
+      }
+      const draft = clone(previous)
+      const index = draft.items.findIndex((item) => item.id === id)
+      const item = draft.items[index]
+      if (!item?.record) throw recordError('NOT_FOUND', '/id', '找不到结构化记录')
+      const latest = item.record.pendingRevision ?? item.record
+      if (batch && latest.scopeId !== batch.scopeId) {
+        throw recordError('SCOPE_MISMATCH', '/scopeId', '记录作用域已变化，请重新选择记录')
+      }
+      if (latest.revision !== input.expectedRevision) throw recordError('REVISION_CONFLICT', '/expectedRevision', '该记录的修订已变化', true)
+      if (!reason || !['adopt', 'reject', 'revoke', 'rollback'].includes(input.action)) {
+        throw recordError('SCHEMA_INVALID', reason ? '/action' : '/reason', '请指定审核动作并填写理由')
+      }
+      if (['adopt', 'reject'].includes(input.action) && latest.state !== 'candidate') {
+        throw recordError('REVISION_CONFLICT', '/action', '只有待审核修订可以采纳或驳回')
+      }
+      const rollback = input.action === 'rollback'
+        ? [...(item.record.history ?? [])].reverse().find((entry) => entry.state === 'active' && entry.itemStatus === 'active')
+        : undefined
+      if (input.action === 'rollback' && !rollback) throw recordError('REVISION_CONFLICT', '/action', '没有可恢复的已采纳修订')
+      if (input.action === 'adopt' && latest.kind === 'skill' && (input.checksPassed !== true
+        || latest.payload.assetKeys.some((key) => !draft.items.some((asset) => asset.record?.kind === 'asset' &&
+          asset.record.key === key && asset.record.profile === latest.profile &&
+          (asset.record.scopeId === latest.scopeId || asset.record.scope === 'global') &&
+          asset.record.state === 'active' && asset.status === 'active')))) {
+        throw recordError('EVIDENCE_INVALID', '/checksPassed', '发布技能需要完成检查及所有可用的依赖资产')
+      }
+      const at = new Date().toISOString()
+      const state = { adopt: 'active', rollback: 'active', reject: 'rejected', revoke: 'revoked' }[input.action]
+      const base = rollback ?? latest
+      let verification = state === 'active' && !isDescriptiveRecord(base) ? 'verified' : base.verification
+      if (state === 'active' && base.evidenceRefs?.length > 0) {
+        const stored = adminRecordEvidence(base.evidenceRefs)
+        if (openHostSession || stored.evidence.some((entry) => entry.artifact)) {
+          const checked = await recheckEvidenceList(stored, undefined, base)
+          verification = checked.evidence.some((entry) => entry.verification === 'verified') ? 'verified'
+            : checked.evidence.some((entry) => entry.verification === 'stale') ? 'stale' : 'unknown'
+        }
+      }
+      const history = [...(item.record.history ?? []), recordSnapshot(item)]
+      if (latest !== item.record) history.push(clone(latest))
+      const next = {
+        ...clone(base), state, revision: latest.revision + 1, actor, at, history,
+        authority: isDescriptiveRecord(base) ? 'observation' : state === 'active' ? 'reviewer' : base.authority,
+        verification,
+        review: { action: input.action, reason, actor, at,
+          ...(batch && { batchId: batch.batchId, expectedRevision: input.expectedRevision, scopeId: batch.scopeId,
+            ...(latest.kind === 'skill' && input.action === 'adopt' && { checksPassed: input.checksPassed === true }) }) },
+      }
+      delete next.pendingRevision
+      if (state === 'active' && next.kind === 'process') findRecordParent(draft.items, next, next)
+      const retained = input.action === 'reject' && latest !== item.record
+      const revised = retained
+        ? { ...item, version: next.revision, updatedAt: at, record: { ...item.record, revision: next.revision, history: [...history, { ...next, history: undefined }], pendingRevision: undefined } }
+        : buildRecordItem(item, next, { layer: base.layer ?? item.layer, ttlDays: base.ttlDays ?? item.ttlDays }, actor,
+          { workspace: item.workspace }, { quote: base.quote ?? item.source.quote }, at)
+      draft.items[index] = revised
+      const receipt = { outcome: state, itemId: id, revision: next.revision, state, errors: [] }
+      if (batch) {
+        const ledger = recordsMeta(draft).mutations
+        ledger[batchKey] ??= { hash: batchHash }
+        ledger[mutationKey] = { hash: mutationHash, receipt }
+      }
+      appendRecordAudit(draft, `record.${input.action}`, revised, actor, at,
+        batch && { batchId: batch.batchId, expectedRevision: input.expectedRevision })
+      await commitRecordState(previous, draft)
+      return receipt
+    })
+  }
+
+  async function reviewRecordsBatch(input = {}, actor = 'user') {
+    if (actor !== 'user') throw recordError('WRITE_FORBIDDEN', '/entries', '审核需要管理员授权')
+    const { batchId, action, entries } = input
+    if (typeof batchId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/u.test(batchId)) {
+      throw recordError('SCHEMA_INVALID', '/batchId', '请提供稳定的审核批次标识')
+    }
+    if (!['adopt', 'reject'].includes(action)) throw recordError('SCHEMA_INVALID', '/action', '批量审核支持采纳或驳回')
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (!reason || reason.length > 2000) throw recordError('SCHEMA_INVALID', '/reason', '请填写最多 2000 字的审核理由')
+    if (!Array.isArray(entries) || entries.length === 0 || entries.length > 50) {
+      throw recordError('SCHEMA_INVALID', '/entries', '每批须选择 1–50 条记录')
+    }
+    const ids = new Set()
+    for (const entry of entries) {
+      if (typeof entry?.id !== 'string' || !entry.id || ids.has(entry.id)) {
+        throw recordError('SCHEMA_INVALID', '/entries', '每条记录必须提供唯一的 ID')
+      }
+      ids.add(entry.id)
+    }
+    const results = []
+    const failures = []
+    for (const [index, entry] of entries.entries()) {
+      const { id, scopeId, expectedRevision, checksPassed } = entry
+      try {
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+          throw recordError('SCHEMA_INVALID', '/expectedRevision', '请提供有效的预期修订号')
+        }
+        if (typeof scopeId !== 'string' || !scopeId || scopeId.length > 2000) {
+          throw recordError('SCHEMA_INVALID', '/scopeId', '请提供记录作用域')
+        }
+        results.push(await reviewRecord(id, { action, reason, expectedRevision, checksPassed }, actor, { batchId, scopeId }))
+      } catch (error) {
+        const failure = recordErrorResult(error, index).errors[0]
+        failures.push({ id, expectedRevision, code: failure.code })
+        results.push({ itemId: id, outcome: 'failed', state: null, revision: null, errors: [failure] })
+      }
+    }
+    let auditWarning
+    if (failures.length > 0 && settings().privacy.auditLog !== false) {
+      try {
+        await serializeRecordWrite(async () => {
+          const previous = await ensureLoaded()
+          if (previous.settings.privacy.auditLog === false) return
+          const draft = clone(previous)
+          const at = new Date().toISOString()
+          for (const failure of failures) {
+            const revision = Number.isSafeInteger(failure.expectedRevision) ? failure.expectedRevision : '—'
+            draft.audit.push({ action: 'record.review.failed', at, actor,
+              detail: `${truncate(failure.id, 120)} · batch ${batchId} · expected r${revision} · ${failure.code}` })
+          }
+          trimAudit(draft)
+          await commitRecordState(previous, draft)
+        })
+      } catch (error) {
+        log('warn', `批量审核失败审计无法保存 ${batchId}：${message(error)}`)
+        auditWarning = 'AUDIT_WRITE_FAILED'
+      }
+    }
+    return { batchId, action, results, ...(auditWarning && { auditWarning }) }
   }
 
   // 访问计数是启发式数据：按 1.5s 合并落盘，避免每次检索都写一次库。
@@ -508,7 +1265,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (accessTimer !== null) return
     accessTimer = setTimeout(() => {
       accessTimer = null
-      flushAccess().catch((error) => log('warn', `访问计数落盘失败：${message(error)}`))
+      serializeRecordWrite(flushAccess).catch((error) => log('warn', `访问计数落盘失败：${message(error)}`))
     }, 1500)
     accessTimer.unref?.()
   }
@@ -649,6 +1406,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     snapshot.id = item.id
     snapshot.type = item.type
     snapshot.version = item.version
+    snapshot.workspace = item.workspace ?? null
     return snapshot
   }
 
@@ -714,6 +1472,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       at: new Date().toISOString(),
       tool,
       actor: options.actor,
+      ...(options.scope != null && { scope: scopeKey(options.scope) }),
       type,
       typeTokens,
       // 关闭操作审计时不落查询原文，避免把可能含隐私的检索词写进账本。
@@ -734,6 +1493,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const tool = typeof options.tool === 'string' && options.tool !== '' ? options.tool : ''
     const type = options.type === 'note' || options.type === 'memory' ? options.type : ''
     const matches = (entry) => {
+      if (options.scope != null && (options.scope.sessionId == null || entry.scope !== scopeKey(options.scope))) return false
       if (tool !== '' && entry.tool !== tool) return false
       if (type !== '' && entry.type !== type && !((entry.typeTokens?.[type] ?? 0) > 0)) return false
       if (since > 0 && Date.parse(entry.at) < since) return false
@@ -765,9 +1525,9 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       ...sum,
       totalTokens: sum.queryTokens + sum.resultTokens,
       allTime: {
-        calls: ledger.calls ?? 0,
-        queryTokens: ledger.queryTokens ?? 0,
-        resultTokens: ledger.resultTokens ?? 0,
+        calls: options.scope == null ? ledger.calls ?? 0 : sum.calls,
+        queryTokens: options.scope == null ? ledger.queryTokens ?? 0 : sum.queryTokens,
+        resultTokens: options.scope == null ? ledger.resultTokens ?? 0 : sum.resultTokens,
       },
       byTool,
       byType,
@@ -829,6 +1589,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const threshold = Math.max(2, active.consolidation.threshold)
     const out = []
     for (const item of current.items) {
+      if (!noteAvailable(item, options.scope, itemMap, now)) continue
       if (item.type !== 'memory') continue
       if (item.status !== 'active' && item.status !== 'conflicted') continue
       if (isExpiredItem(item, now)) continue
@@ -902,6 +1663,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (active.consolidation.enabled !== true) throw createError('CONSOLIDATION_OFF', '固化功能已在设置里关闭')
     const item = current.items.find((candidate) => candidate.id === id)
     if (item === undefined) throw createError('NOT_FOUND', `找不到条目 ${id}`)
+    assertLegacyTarget(item, options.context)
     if (layerInfo(item.layer).immutable) throw createError('READ_ONLY', `${item.layer} 是不可变层，不需要固化`)
     if (decision !== 'approve' && decision !== 'reject') {
       throw createError('INVALID_DECISION', 'decision 只能是 approve 或 reject')
@@ -974,14 +1736,15 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const active = settings()
     const pageSize = clampInt(options.limit, 1, active.retrieval.maxLimit, active.ui.pageSize)
     const offset = clampInt(options.offset, 0, Number.MAX_SAFE_INTEGER, 0)
-    const filtered = filterItems(current.items, options, active)
+    const filtered = filterItems(current.items, options, active).filter((item) => !item.identityAmbiguous
+      && noteAvailable(item, options.scope, itemMap))
     const sorted = sortItems(filtered, options.sort ?? 'updated')
     return {
-      items: sorted.slice(offset, offset + pageSize).map(decorate),
+      items: sorted.slice(offset, offset + pageSize).map((item) => decorateVisible(item, options.scope)),
       total: sorted.length,
       offset,
       limit: pageSize,
-      stats: summarize(current, active),
+      stats: summarize(options.scope == null ? current : { ...current, items: filtered, meta: {} }, active),
     }
   }
 
@@ -997,43 +1760,95 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const workspace = normalizeWorkspace(options.workspace)
     const limit = clampInt(options.limit, 1, 200, 20)
     const offset = clampInt(options.offset, 0, Number.MAX_SAFE_INTEGER, 0)
-    const notebook = NOTEBOOK_IDS.includes(options.notebook) ? options.notebook : undefined
+    const notebook = options.notebook
     const keyword = typeof options.keyword === 'string' ? options.keyword.trim().toLowerCase() : ''
-    const notes = usableNotes(current, workspace)
-    const referenced = referencedNoteIds(current)
-    const filtered = notes.filter((note) => {
-      if (notebook !== undefined && (note.notebook ?? 'memory') !== notebook) return false
+    const scope = options.scope ?? (workspace === null ? undefined : hostScope({ workspace }, settings()))
+    const now = Date.now()
+    if (notebook === 'review' && scope == null && options.actor !== 'agent') {
+      const entries = catalogReviewEntries(keyword)
+      return { items: entries.slice(offset, offset + limit), total: entries.length, offset, limit,
+        groups: [], totalNotes: entries.length }
+    }
+    const visible = (item) => noteAvailable(item, scope, itemMap, now)
+    const reviewIds = options.excludeReview === true && scope == null
+      ? new Set(catalogReviewEntries('').map((entry) => entry.id)) : new Set()
+    const notes = options.includeArchived === true && scope === undefined
+      ? current.items.filter((item) => catalogNotebook(item) !== null && !item.identityAmbiguous
+        && item.duplicateOf == null && item.supersededBy == null)
+      : usableNotes(current, workspace, now, scope, itemMap).filter((item) => layerEnabled(settings(), item.layer))
+    const displayed = notes.filter((item) => !reviewIds.has(item.id))
+    const referenced = referencedNoteIds(current, visible)
+    const projectOf = (item) => projectIdOf(item, settings())
+    const home = options.parentId ? itemMap.get(options.parentId) : undefined
+    const homeProject = home && visible(home) && (home.record?.kind ?? home.migration?.kind) === 'project' ? projectOf(home) : null
+    const filtered = displayed.filter((note) => {
+      if (notebook != null && !matchesNotebook(note, notebook)) return false
       if (keyword !== '' && !matchesQuery(note, keyword)) return false
+      if (options.projectId && projectOf(note) !== options.projectId) return false
+      const parentId = note.record?.parentItemId ?? note.migration?.detailOf
+      if (options.parentId && (parentId
+        ? parentId !== options.parentId
+        : catalogNotebook(note) !== 'project' || homeProject == null || note.id === options.parentId
+          || projectOf(note) !== homeProject || profileOf(note) !== profileOf(home))) return false
+      const kind = catalogKind(note)
+      if (options.kind === 'history') return note.record == null
+      if (options.kind && kind !== options.kind) return false
       return true
     })
     const sorted = sortItems(filtered, options.sort ?? 'updated')
     const items = sorted.slice(offset, offset + limit).map((note) => ({
       id: note.id,
-      type: 'note',
+      type: note.type,
       title: note.title,
       content: truncate(String(note.content ?? '').replace(/\s+/g, ' ').trim(), 120),
       summary: truncate(String(note.content ?? '').replace(/\s+/g, ' ').trim(), 120),
-      notebook: note.notebook ?? 'memory',
-      notebookName: notebookName(note.notebook ?? 'memory'),
+      notebook: catalogNotebook(note),
+      notebookName: notebookName(catalogNotebook(note)),
       layer: note.layer,
       tags: Array.isArray(note.tags) ? note.tags : [],
       updatedAt: note.updatedAt,
       importance: note.importance,
       referenced: referenced.has(note.id),
+      projectId: projectOf(note),
+      status: note.status,
+      sourceKind: note.migration == null ? note.source?.kind : 'migration',
+      ...(note.migration && { placement: note.migration.placement,
+        historicalQuoteVerified: note.migration.origins?.some((origin) => origin.verification === 'verified') }),
+      confidence: note.source?.confidence,
+      ...(note.record != null && {
+        kind: note.record.kind, revision: note.record.revision, hash: note.record.hash,
+        state: note.record.state, parentId: note.record.parentItemId,
+        verification: note.record.verification, authority: note.record.authority, key: note.record.key,
+        ...(note.record.kind === 'skill' && { triggers: note.record.payload.triggers, excludes: note.record.payload.excludes }),
+      }),
+      ...(note.record == null && catalogKind(note) != null && { kind: catalogKind(note), parentId: note.migration?.detailOf }),
+      ...(note.source?.scopeUnassigned === true && note.migration?.needsReview !== false && { unassigned: true }),
     }))
     return {
       items,
       total: filtered.length,
       offset,
       limit,
-      groups: [...notesByNotebook(notes).entries()].map(([id, count]) => ({
+      groups: [...notesByNotebook(displayed).entries()].map(([id, count]) => ({
         id,
         name: notebookName(id),
         count,
       })),
-      totalNotes: notes.length,
+      totalNotes: displayed.length,
       usage: recordUsage('memory_notes', options, items),
     }
+  }
+
+  function catalogReviewEntries(keyword) {
+    const current = currentState()
+    const candidates = current.items.filter((item) => item.duplicateOf == null && item.supersededBy == null
+      && (item.record?.state === 'candidate' || item.record?.pendingRevision)
+      && (keyword === '' || matchesQuery(item, keyword)
+        || item.record.pendingRevision?.summary.toLowerCase().includes(keyword)))
+      .map((item) => ({ ...decorate(item), notebook: catalogNotebook(item),
+        kind: item.record.kind, reviewType: 'record' }))
+    return [...candidates, ...legacyReview({ keyword }, true).items
+      .map((entry) => ({ ...entry, id: entry.itemId, reviewType: 'legacy' }))]
   }
 
   /**
@@ -1047,36 +1862,39 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const limit = clampInt(options.limit, 1, active.retrieval.maxLimit, active.retrieval.defaultLimit)
     const status = options.status ?? 'usable'
     const workspace = normalizeWorkspace(options.workspace)
+    const scope = options.scope ?? (workspace === null ? undefined : hostScope({ workspace }, active))
+    const eligible = new Map(filterItems(current.items, { ...options, query: '', workspace: undefined, status }, active)
+      .filter((item) => noteAvailable(item, scope, itemMap) && (scope == null || isExpiredItem(item) === false))
+      .map((item) => [item.id, item]))
     const started = Date.now()
     // 所有检索出口统一记账：搜索次数、慢查询、最近一次注入的命中情况。
     const finish = (payload) => {
       const tookMs = Date.now() - started
       current.meta.searches = (current.meta.searches ?? 0) + 1
-      noteSlowQuery(current, active, {
+      if (options.scope == null) noteSlowQuery(current, active, {
         at: new Date().toISOString(),
         query: truncate(query, 120),
         tookMs,
         results: payload.items.length,
         path: payload.breakdown,
       })
-      noteInjectionHits(current, payload.items)
+      if (scope == null) noteInjectionHits(current, payload.items)
       return { ...payload, tookMs }
     }
 
     if (query === '') {
       // 空查询=按重要度/时间列一批，不需要经过索引
-      const scope = filterItems(current.items, { ...options, status }, active)
-      const sorted = sortItems(scope, options.sort ?? 'updated').slice(0, limit)
+      const sorted = sortItems([...eligible.values()], options.sort ?? 'updated').slice(0, limit)
       for (const item of sorted) {
         item.accessCount = (item.accessCount ?? 0) + 1
         item.lastAccessAt = new Date().toISOString()
         reinforce(item, 'hit')
       }
       if (sorted.length > 0) scheduleAccessPersist()
-      const listed = sorted.map((item) => ({ ...decorate(item), score: round(scoreItem(item, new Set(), active, Date.now())) }))
+      const listed = sorted.map((item) => ({ ...decorateVisible(item, scope), score: round(scoreItem(item, 0, active, Date.now())) }))
       return finish({
         items: listed,
-        total: scope.length,
+        total: eligible.size,
         query,
         limit,
         tokens: 0,
@@ -1092,7 +1910,6 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         limit,
         layer: options.layer,
         type: options.type,
-        notebook: options.notebook,
         tags: options.tags,
         status,
         weights: active.retrieval.weights,
@@ -1101,18 +1918,19 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         graphDepth: active.retrieval.graphDepth,
         graphSeeds: active.retrieval.graphSeeds,
         graphMinWeight: active.retrieval.graphMinWeight,
+        allowedIds: [...eligible.keys()],
       })
+      if (result != null) {
       const hits = []
       for (const hit of result.hits ?? []) {
-        const item = itemMap.get(hit.id)
+        const item = eligible.get(hit.id)
         if (item === undefined) continue
-        if (workspace !== null && item.workspace !== null && item.workspace !== workspace) continue
         if (isExpiredItem(item, started)) continue
         item.accessCount = (item.accessCount ?? 0) + 1
         item.lastAccessAt = new Date().toISOString()
         reinforce(item, 'hit')
         const score = hit.score * forgettingFactor(item, active, started)
-        hits.push({ ...decorate(item), score: round(score), breakdown: hit.breakdown })
+        hits.push({ ...decorateVisible(item, scope), score: round(score), breakdown: hit.breakdown })
       }
       hits.sort((left, right) => right.score - left.score)
       if (hits.length > 0) scheduleAccessPersist()
@@ -1127,31 +1945,33 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         cached: false,
         breakdown: 'go',
       })
+      }
     }
 
     // 2) 回退：Node 内置倒排 + 语义 + 图谱
     const result = await searchEngine.search({
-      items: itemMap,
+      items: eligible,
+      visibilityKey: createHash('sha256').update(JSON.stringify([
+        scope == null ? null : scopeKey(scope), scope?.turnId ?? null, [...eligible.keys()],
+      ])).digest('hex'),
       query,
       limit,
       layer: options.layer,
       type: options.type,
-      notebook: options.notebook,
       tags: options.tags,
       status,
     })
     // 命中即"被想起"：累计访问次数，供"记忆提升"使用。
     const hits = []
     for (const hit of result.items) {
-      const item = itemMap.get(hit.item.id)
+      const item = eligible.get(hit.item.id)
       if (item === undefined) continue
-      if (workspace !== null && item.workspace !== null && item.workspace !== workspace) continue
       if (isExpiredItem(item, started)) continue
       item.accessCount = (item.accessCount ?? 0) + 1
       item.lastAccessAt = new Date().toISOString()
       reinforce(item, 'hit')
       const score = hit.score * forgettingFactor(item, active, started)
-      hits.push({ ...decorate(item), score: round(score), breakdown: hit.breakdown })
+      hits.push({ ...decorateVisible(item, scope), score: round(score), breakdown: hit.breakdown })
     }
     hits.sort((left, right) => right.score - left.score)
     if (hits.length > 0) scheduleAccessPersist()
@@ -1168,12 +1988,164 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     })
   }
 
-  function getItem(id, workspace) {
-    const item = findItemById(currentState().items, id)
+  function decorateVisible(item, scope) {
+    const result = decorate(item)
+    if (scope == null) return result
+    if (result.migration) {
+      const { origins, aliasIds, ...migration } = result.migration
+      const { quote, sessionId, turn, actor, role, rationale, ...source } = result.source
+      result.migration = migration
+      result.source = source
+    }
+    const mayRefer = (id) => {
+      const target = itemMap.get(id)
+      return target !== undefined && noteAvailable(target, scope, itemMap)
+    }
+    for (const key of ['refs', 'conflicts', 'supersedes']) {
+      if (Array.isArray(result[key])) result[key] = result[key].filter(mayRefer)
+    }
+    for (const key of ['duplicateOf', 'supersededBy']) {
+      if (result[key] && !mayRefer(result[key])) result[key] = null
+    }
+    if (result.record != null) {
+      const { pendingRevision, ...record } = result.record
+      result.record = record
+    }
+    return result
+  }
+
+  function getItem(id, workspace, options = {}) {
+    const scope = workspace !== null && typeof workspace === 'object' ? workspace
+      : typeof workspace === 'string' ? hostScope({ workspace }, settings()) : undefined
+    const items = currentState().items
+    const active = settings()
+    const readable = (entry) => !entry.identityAmbiguous && (scope == null
+      || (noteAvailable(entry, scope, itemMap) && layerEnabled(active, entry.layer) && !isExpiredItem(entry)))
+    const exact = itemMap.get(String(id ?? '').trim())
+    const item = exact === undefined ? findItemById(items.filter(readable), id) : readable(exact) ? exact : undefined
     if (item === undefined) return undefined
-    const scope = normalizeWorkspace(workspace)
-    if (scope !== null && item.workspace !== null && item.workspace !== scope) return undefined
-    return decorate(item)
+    if ((options.revision !== undefined && item.record?.revision !== options.revision)
+      || (options.hash !== undefined && item.record?.hash !== options.hash)) {
+      throw createError('REVISION_CONFLICT', 'The entry changed. Refresh its current revision and select it again.')
+    }
+    const result = decorateVisible(item, scope)
+    if (item.record != null) {
+      result.evidence = scope == null
+        ? adminRecordEvidence(item.record.evidenceRefs)
+        : resolveRecordEvidence(item.record.evidenceRefs, scope, isDescriptiveRecord(item.record))
+      if (scope == null && item.record.pendingRevision) {
+        result.pendingEvidence = adminRecordEvidence(item.record.pendingRevision.evidenceRefs)
+      }
+      if (item.record.kind === 'asset') result.asset = inspectAsset(item, scope ?? hostScope({ workspace: item.workspace }, settings()), options.inputs)
+      if (options.historyRevision !== undefined) {
+        const revision = item.record.history?.find((entry) => entry.revision === options.historyRevision)
+        if (revision === undefined) return undefined
+        result.historical = { record: clone(revision), evidence: scope == null
+          ? adminRecordEvidence(revision.evidenceRefs) : resolveRecordEvidence(revision.evidenceRefs, scope, isDescriptiveRecord(revision)) }
+      }
+    } else if (scope == null) {
+      const hint = legacyReviewHint(item)
+      if (hint) result.legacyReview = hint
+    }
+    if (catalogNotebook(item) === 'pitfall') Object.assign(result, pitfallDetails(item))
+    return result
+  }
+
+  function adminRecordEvidence(refs) {
+    const index = currentState().meta.records?.evidence ?? {}
+    const evidence = []
+    const missingEvidence = []
+    for (const ref of refs ?? []) {
+      if (!Object.hasOwn(index, ref)) missingEvidence.push({ ref, reason: 'unavailable' })
+      else evidence.push(clone(index[ref]))
+    }
+    return { evidence, missingEvidence }
+  }
+
+  async function recheckEvidenceList(result, scope, record) {
+    const evidence = await Promise.all(result.evidence.map((source) => recheckEvidence(source, scope, record)))
+    const missingEvidence = [...result.missingEvidence.filter(({ ref }) => !evidence.some((source) => source.ref === ref))]
+    for (const source of evidence) {
+      if (source.verification !== 'verified') missingEvidence.push({
+        ref: source.ref, reason: source.recheck === 'not-applicable' ? source.verification : source.recheck,
+      })
+    }
+    return { evidence, missingEvidence }
+  }
+
+  function evidenceVerification(result) {
+    if (result.evidence.some((source) => source.verification === 'verified')) return 'verified'
+    return result.evidence.some((source) => source.verification === 'stale') ? 'stale' : 'unknown'
+  }
+
+  async function getItemWithEvidence(id, scope, options) {
+    const found = getItem(id, scope, options)
+    if (!found?.record) return found
+    const original = itemMap.get(found.id)
+    const active = settings()
+    const item = clone(found)
+    for (const [entry, key, record] of [
+      [item, 'evidence', item.record],
+      [item, 'pendingEvidence', item.record.pendingRevision],
+      [item.historical, 'evidence', item.historical?.record],
+    ]) {
+      if (!entry?.[key] || !record) continue
+      const checked = await recheckEvidenceList(entry[key], scope, record)
+      entry[key] = checked
+      if (record.evidenceRefs?.length > 0) record.verification = evidenceVerification(checked)
+    }
+    if (settings() !== active || itemMap.get(found.id) !== original || !getItem(id, scope, options)) return undefined
+    return item
+  }
+
+  function isProtectedLegacyReview(item) {
+    return item.record != null || item.pinned || item.fixed || item.consolidated || item.source?.orchestra != null
+      || layerInfo(item.layer).immutable || item.id.startsWith('orch_') || item.id.startsWith('template:')
+      || ['fixed', 'consolidated'].includes(item.status)
+  }
+
+  function legacyReviewHint(item, index = currentState().meta.legacyOptimization?.entries) {
+    if (isProtectedLegacyReview(item) || blockedLegacyIds.has(item.id) || item.migration?.needsReview === false) return undefined
+    const baseline = legacyHintBaseline.get(item.id)
+    if (!baseline || baseline[0] !== item.title || baseline[1] !== item.content || baseline[2] !== item.version) return undefined
+    const hint = index instanceof Map ? index.get(item.id) : index?.find((entry) => entry.itemId === item.id)
+    return hint?.itemDigest ? clone(hint) : undefined
+  }
+
+  function legacyReview(options = {}, all = false) {
+    const current = currentState()
+    const fromIndex = new Map((current.meta.legacyOptimization?.entries ?? []).map((entry) => [entry.itemId, entry]))
+    const entries = current.items.flatMap((item) => {
+      if (isProtectedLegacyReview(item) || blockedLegacyIds.has(item.id)) return []
+      const hint = legacyReviewHint(item, fromIndex)
+      if (item.duplicateOf != null || item.supersededBy != null) return []
+      if (item.migration?.needsReview === false) return []
+      if (hint === undefined && item.source?.scopeUnassigned !== true && item.migration?.needsReview !== true
+        && catalogNotebook(item) !== 'asset') return []
+      if (options.notebook && !matchesNotebook(item, options.notebook)) return []
+      if (options.keyword && !matchesQuery(item, String(options.keyword).toLowerCase())) return []
+      const missing = hint?.missing ?? [
+        ...(item.workspace == null ? ['project'] : []),
+        ...(catalogNotebook(item) === 'asset' ? ['location'] : []),
+        ...(!item.source?.quote ? ['evidence'] : []),
+      ]
+      if (hint === undefined && missing.length === 0 && item.migration?.needsReview !== true) return []
+      return [{ ...hint, itemId: item.id, title: item.title, notebook: catalogNotebook(item), status: hint?.status ?? item.status,
+        workspace: item.workspace, state: 'needsReview', missing }]
+    })
+    for (const [itemId, rows] of ambiguousItemIds) {
+      if (blockedLegacyIds.has(itemId)) continue
+      const entry = fromIndex.get(itemId)
+      const notebook = entry?.notebook ?? null
+      if ((!options.notebook || options.notebook === notebook)
+        && (!options.keyword || itemId.includes(options.keyword))) {
+        entries.push({ itemId, title: itemId, notebook,
+          state: 'blocked', missing: ['collision'], collision: { rows } })
+      }
+    }
+    const limit = clampInt(options.limit, 1, 200, 20)
+    const offset = clampInt(options.offset, 0, Number.MAX_SAFE_INTEGER, 0)
+    return { items: all ? entries : entries.slice(offset, offset + limit), total: entries.length, offset, limit }
   }
 
   /**
@@ -1200,6 +2172,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const to = new Date(until).toISOString()
     const all = current.audit
       .filter((entry) => entry.kind === 'change' && entry.change !== undefined)
+      .filter((entry) => {
+        if (options.scope == null) return true
+        const item = itemMap.get(entry.change.itemId)
+        if (item === undefined || !noteAvailable(item, options.scope, itemMap)) return false
+        return [entry.change.before, entry.change.after].filter(Boolean).every((snapshot) =>
+          Object.hasOwn(snapshot, 'workspace') && snapshot.workspace === item.workspace)
+      })
       .filter((entry) => entry.at >= from && entry.at <= to)
       .filter((entry) => entity === 'all' || entry.change.entity === entity)
       .filter((entry) => layer === undefined || entry.change.layer === layer)
@@ -1225,7 +2204,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       before: trimChangeSnapshot(entry.change.before, options.includeContent === true),
       after: trimChangeSnapshot(entry.change.after, options.includeContent === true),
     }))
-    const changes = current.audit.filter((entry) => entry.kind === 'change')
+    const changes = options.scope == null ? current.audit.filter((entry) => entry.kind === 'change') : [...all].reverse()
     return {
       range: { since: from, until: to },
       filters: { entity, layer: layer ?? null, itemId: itemId ?? null, operation: operation ?? null },
@@ -1258,23 +2237,37 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
   }
 
-  function decoratePitfall(item) {
-    return { ...decorate(item), pitfall: parsePitfallContent(item.content) }
+  function pitfallDetails(item) {
+    const fields = parsePitfallContent(item.content)
+    const payload = item.record?.payload ?? item.migration?.payload ?? {}
+    return {
+      pitfall: Object.fromEntries(Object.entries(fields).map(([name, value]) =>
+        [name, item.record ? payload[name] ?? '' : value || payload[name] || ''])),
+      pitfallStructured: item.record?.kind === 'pitfall'
+        || Boolean(fields.problem && fields.solution && item.content.replace(/\r\n/gu, '\n') === formatPitfallBody(fields)),
+    }
   }
 
-  /** 新增一条踩坑笔记；内容统一成四段，便于人和智能体稳定读取。 */
-  async function recordPitfall(input = {}, actor = 'agent') {
-    const active = settings()
-    assertEnabled(active)
-    const problem = truncate(String(input.problem ?? input.title ?? '').trim(), MAX_CONTENT)
-    const cause = truncate(String(input.cause ?? '').trim(), MAX_CONTENT)
-    const solution = truncate(String(input.solution ?? '').trim(), MAX_CONTENT)
-    const prevention = truncate(String(input.prevention ?? '').trim(), MAX_CONTENT)
+  function decoratePitfall(item) {
+    return { ...decorate(item), ...pitfallDetails(item) }
+  }
+
+  function formatPitfall(input, previous = undefined) {
+    const fields = previous ? pitfallDetails(previous).pitfall : {}
+    const clean = (name, fallback = '') => truncate(String(input[name] ?? fields[name] ?? fallback).trim(), MAX_CONTENT)
+    const problem = clean('problem', input.title)
+    const cause = clean('cause')
+    const solution = clean('solution')
+    const prevention = clean('prevention')
     if (problem === '' || solution === '') {
       throw createError('PITFALL_REQUIRED', '踩坑笔记至少需要 problem（现象）和 solution（解决办法）')
     }
-    const title = truncate(String(input.title ?? problem).trim(), 120) || '未命名踩坑'
-    const content = [
+    const title = truncate(String(input.title ?? previous?.title ?? problem).trim(), 120) || '未命名踩坑'
+    return { title, content: formatPitfallBody({ problem, cause, solution, prevention }) }
+  }
+
+  function formatPitfallBody({ problem, cause, solution, prevention }) {
+    return [
       '## 现象',
       problem,
       '',
@@ -1287,20 +2280,53 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       '## 预防',
       prevention === '' ? '待补充。' : prevention,
     ].join('\n')
+  }
+
+  /** 新增一条踩坑笔记；内容统一成四段，便于人和智能体稳定读取。 */
+  async function recordPitfall(input = {}, actor = 'agent', options = {}) {
+    checkLegacyFields(input)
+    if (actor === 'agent' && strictRecords() && options.context?.authorized !== true) {
+      throw recordError('SCOPE_MISMATCH', '/workspace', '踩坑笔记需要可信项目')
+    }
+    assertEnabled(settings())
     const layer = input.layer === undefined ? 'L4' : normalizeLayer(input.layer)
     const item = await createItem({
       type: 'note',
       notebook: 'pitfall',
       layer,
-      title,
-      content,
+      ...formatPitfall(input),
       tags: ['踩坑', ...(Array.isArray(input.tags) ? input.tags : [])],
       importance: input.importance ?? 7,
       pinned: input.pinned === true,
       sessionId: input.sessionId,
       workspace: input.workspace,
-    }, actor)
+    }, actor, { ...options, specialized: true, pitfall: true })
     return { item: decoratePitfall(item), duplicateOf: item.duplicateOf ?? null }
+  }
+
+  function updatePitfall(id, input = {}, actor = 'user', options = {}) {
+    return serializeRecordWrite(async () => {
+      checkLegacyFields(input)
+      await ensureLoaded()
+      const item = itemMap.get(id)
+      if (!item || catalogNotebook(item) !== 'pitfall'
+        || (options.context && !noteAvailable(item, options.context, itemMap))) {
+        throw createError('NOT_FOUND', '找不到该踩坑笔记')
+      }
+      assertLegacyTarget(item, options.context)
+      if (!pitfallDetails(item).pitfallStructured) {
+        throw recordError('PITFALL_FORMAT_UNSUPPORTED', '/id', '请编辑这条历史踩坑笔记的原文')
+      }
+      if (input.expectedVersion != null && (!Number.isSafeInteger(input.expectedVersion)
+        || input.expectedVersion !== item.version)) {
+        throw recordError('REVISION_CONFLICT', '/expectedVersion', '记录已更新，请刷新后重试', true)
+      }
+      if (input.workspace != null && normalizeWorkspace(input.workspace) !== item.workspace) {
+        throw recordError('SCOPE_MISMATCH', '/workspace', '编辑踩坑笔记时需要保持原工作区')
+      }
+      const edited = await updateItem(id, formatPitfall(input, item), actor, { ...options, specialized: true })
+      return { item: decoratePitfall(edited), duplicateOf: edited.duplicateOf ?? null }
+    })
   }
 
   /** 查踩坑：query 为空时按最近更新列出；有 query 时走混合检索。 */
@@ -1309,7 +2335,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const limit = clampInt(options.limit, 1, 50, 10)
     const query = typeof options.query === 'string' ? options.query.trim() : ''
     if (query === '') {
-      const result = listItems({ type: 'note', notebook: 'pitfall', status: 'usable', limit, sort: 'updated' })
+      const result = listItems({ ...options, notebook: 'pitfall', status: 'usable', limit, sort: 'updated' })
       return {
         query,
         total: result.total,
@@ -1319,7 +2345,6 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const result = await searchItems({
       ...options,
       query,
-      type: 'note',
       notebook: 'pitfall',
       status: 'usable',
       limit,
@@ -1338,7 +2363,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   async function checkPitfalls(input = {}) {
     const query = typeof input.query === 'string' ? input.query.trim() : ''
     if (query === '') throw createError('QUERY_REQUIRED', 'check 需要 query（当前任务/错误现象）')
-    const result = await searchPitfalls({ query, limit: input.limit ?? 5 })
+    const result = await searchPitfalls({ ...input, query, limit: input.limit ?? 5 })
     return {
       query,
       found: result.items.length > 0,
@@ -1353,6 +2378,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   // ---------------------------------------------------------------- 写入 ----
 
   async function createItem(input = {}, actor = 'user', options = {}) {
+    if (Object.hasOwn(input, 'record') && options.specialized !== true) {
+      return withRecordHooks(await serializeRecordWrite(() => writeRecord(input, null, actor, options.context)))
+    }
+    requireRecord(input, actor, options)
     const beforeHook = options.skipHooks === true
       ? { allowed: true, input }
       : await writeHooks.runBefore({ action: 'create', input, target: null, actor })
@@ -1360,6 +2389,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       throw createError('WRITE_BLOCKED', beforeHook.reason)
     }
     input = beforeHook.input
+    requireRecord(input, actor, options)
+    if (options.context) input = scopedLegacyInput(input, options.context)
+    if (options.pitfall && (input.type !== 'note' || input.notebook !== 'pitfall' || !String(input.content ?? '').trim())) {
+      throw recordError('SCHEMA_INVALID', '/content', '踩坑条目必须保留完整笔记')
+    }
     const afterCreate = async (item) => {
       if (options.skipHooks !== true) {
         await writeHooks.runAfter({ action: 'create', actor, input, before: null, item })
@@ -1393,8 +2427,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const source = normalizeSource({
       kind: actor === 'agent' ? 'agent' : actor === 'import' ? 'import' : 'user',
       sessionId: input.sessionId,
+      ...(options.pitfall && options.context?.authorized && {
+        profile: options.context.profile, projectId: options.context.projectId,
+      }),
       workspace,
+      legacyShared: actor === 'user' && input.workspace === '',
       quote: input.quote ?? input.source?.quote,
+      rationale: input.rationale,
       turn: input.turn ?? input.source?.turn,
       confidence: input.confidence ?? input.source?.confidence,
     })
@@ -1408,7 +2447,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       content,
       tags: normalizeTags(input.tags),
       questions: normalizeQuestions(input.questions),
-      refs: resolveRefIds(input.refs, current.items, null).refs,
+      refs: resolveRefIds(input.refs, options.context ? current.items.filter((item) => !item.record && (item.workspace === workspace || item.workspace === null)) : current.items, null).refs,
       indexMode: input.indexMode === true,
       importance: clampInt(input.importance, 1, 10, active.write.defaultImportance),
       status: 'active',
@@ -1430,6 +2469,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     // 而不是堆一条新记忆。没有键时仍走内容相似度去重。
     if (key !== null) {
       const existing = current.items.find((candidate) => candidate.key === key
+        && !candidate.record && !candidate.source?.orchestra
         && candidate.type === type
         && candidate.layer === layer
         && candidate.notebook === notebook
@@ -1506,11 +2546,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   }
 
   async function updateItem(id, patch = {}, actor = 'user', options = {}) {
+    if (Object.hasOwn(patch, 'record') && options.specialized !== true) {
+      return withRecordHooks(await serializeRecordWrite(() => writeRecord(patch, id, actor, options.context)))
+    }
+    requireRecord(patch, actor, options)
     const current = await ensureLoaded()
     const active = settings()
     const index = current.items.findIndex((candidate) => candidate.id === id)
     if (index < 0) throw createError('NOT_FOUND', `找不到条目 ${id}`)
     const before = current.items[index]
+    assertLegacyTarget(before, options.context)
     const beforeChange = clone(before)
     const beforeHook = options.skipHooks === true
       ? { allowed: true, input: patch }
@@ -1519,13 +2564,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       throw createError('WRITE_BLOCKED', beforeHook.reason)
     }
     patch = beforeHook.input
+    requireRecord(patch, actor, options)
+    if (options.context) patch = scopedLegacyInput(patch, options.context, true)
     assertLayerWritable(active, before.layer, actor)
     const next = { ...before }
     if (patch.title !== undefined) next.title = truncate(String(patch.title).trim(), MAX_TITLE) || before.title
     if (patch.content !== undefined) next.content = truncate(String(patch.content), MAX_CONTENT)
     if (patch.tags !== undefined) next.tags = normalizeTags(patch.tags)
     if (patch.questions !== undefined) next.questions = normalizeQuestions(patch.questions)
-    if (patch.refs !== undefined) next.refs = resolveRefIds(patch.refs, current.items, id).refs
+    if (patch.refs !== undefined) next.refs = resolveRefIds(patch.refs,
+      options.context ? current.items.filter((item) => !item.record && (item.workspace === before.workspace || item.workspace === null)) : current.items, id).refs
     if (patch.indexMode !== undefined) next.indexMode = patch.indexMode === true
     if (patch.importance !== undefined) next.importance = clampInt(patch.importance, 1, 10, before.importance)
     if (patch.layer !== undefined) {
@@ -1614,6 +2662,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (wanted.size === 0) return
     for (const target of current.items) {
       if (!wanted.has(target.id)) continue
+      if (target.record || target.source?.orchestra || target.workspace !== item.workspace) continue
       if (layerInfo(target.layer).immutable) continue
       if (target.supersededBy === item.id) continue
       const before = clone(target)
@@ -1628,11 +2677,12 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
   }
 
-  async function deleteItems(ids, actor = 'user') {
+  async function deleteItems(ids, actor = 'user', options = {}) {
     const current = await ensureLoaded()
     const active = settings()
     const wanted = new Set((Array.isArray(ids) ? ids : [ids]).filter((id) => typeof id === 'string'))
     if (wanted.size === 0) return { deleted: 0 }
+    for (const item of current.items) if (wanted.has(item.id)) assertLegacyTarget(item, options.context)
     const removed = []
     const removedItems = []
     current.items = current.items.filter((item) => {
@@ -1671,6 +2721,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     let changed = 0
     for (const item of current.items) {
       if (!wanted.has(item.id)) continue
+      if (item.source?.orchestra || (item.record && (actor !== 'user' || item.record.state !== 'active' || !['archive', 'restore'].includes(action)))) continue
       if (layerInfo(item.layer).immutable && actor !== 'user' && !active.write.allowImmutableEdit) continue
       const before = changed
       const beforeChange = clone(item)
@@ -1821,7 +2872,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           if (item.status !== 'active' || item.pinned) continue
           const isNote = item.type === 'note'
           const days = isNote
-            ? clampInt(notebooks[item.notebook] ?? 0, 0, 3650, 0)
+            ? clampInt(notebooks[catalogNotebook(item)] || notebooks[item.notebook] || 0, 0, 3650, 0)
             : clampInt(layers[item.layer] ?? 0, 0, 3650, 0)
           if (days <= 0) continue
           const age = (now - Date.parse(item.updatedAt)) / 86400000
@@ -1887,7 +2938,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         const before = current.audit.length
         current.audit = keep === 0 ? [] : current.audit.slice(-keep)
         report.tasks.push({ task, changed: before - current.audit.length, note: `清理审计日志 ${before - current.audit.length} 条` })
-        await persist()
+        await persist({ replaceAudit: true })
       } else if (task === 'limits') {
         const maxItems = clampInt(active.maintenance.maxItems, 100, 1_000_000, 100_000)
         let removed = 0
@@ -1943,10 +2994,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (tokens.size === 0) return undefined
     let best
     let bestScore = 0
+    const active = settings()
     for (const candidate of items) {
       if (candidate.id === item.id) continue
       if (candidate.type !== item.type) continue
       if (candidate.workspace !== item.workspace) continue
+      if (!samePitfallOwner(item, candidate, active)) continue
+      if (catalogNotebook(candidate) === 'pitfall' && !isUsable(candidate)) continue
       const score = jaccard(tokens, tokenize(`${candidate.title} ${candidate.content}`))
       if (score >= threshold && score > bestScore) {
         best = candidate
@@ -1963,8 +3017,9 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (tokens.size === 0) return 0
     let marked = 0
     for (const other of current.items) {
-      if (other.id === item.id || other.layer !== item.layer) continue
+      if (other.id === item.id || other.layer !== item.layer || other.record || other.source?.orchestra) continue
       if (other.workspace !== item.workspace) continue
+      if (!samePitfallOwner(item, other, active)) continue
       const score = jaccard(tokens, tokenize(`${other.title} ${other.content}`))
       if (score < threshold) continue
       if (!item.conflicts.includes(other.id)) item.conflicts.push(other.id)
@@ -2000,6 +3055,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const winner = current.items.find((item) => item.id === winnerId)
     const loser = current.items.find((item) => item.id === loserId)
     if (winner === undefined || loser === undefined) throw createError('NOT_FOUND', '冲突条目不存在')
+    assertLegacyTarget(winner)
+    assertLegacyTarget(loser)
     if (winner.type !== loser.type) throw createError('INVALID_CONFLICT', '不同类型不能合并')
     if (!layerInfo(winner.layer).conflictable || !layerInfo(loser.layer).conflictable) {
       throw createError('INVALID_CONFLICT', '只有可冲突层支持合并')
@@ -2056,7 +3113,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   async function dedupeAll(current, active) {
     const threshold = active.maintenance.conflictThreshold
     const scan = current.items
-      .filter((item) => item.status !== 'expired')
+      .filter((item) => item.status !== 'expired' && !item.record && !item.source?.orchestra)
       .slice(0, DEDUPE_SCAN_LIMIT)
     if (scan.length < 2) return { changed: 0, scanned: scan.length }
     const payload = scan.map((item) => ({
@@ -2072,6 +3129,15 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (left === undefined || right === undefined) continue
       if (left.type !== right.type) continue
       if (left.workspace !== right.workspace) continue
+      if (!samePitfallOwner(left, right, active)) continue
+      if (catalogNotebook(left) === 'pitfall') {
+        if (!isUsable(left) || !isUsable(right)) continue
+        const [canonical, duplicate] = [left, right].sort((a, b) => Number(b.pinned) - Number(a.pinned)
+          || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+        duplicate.duplicateOf = canonical.id
+        changed += 1
+        continue
+      }
       if (layerInfo(left.layer).conflictable && layerInfo(right.layer).conflictable) {
         if (!left.conflicts.includes(right.id)) left.conflicts.push(right.id)
         if (!right.conflicts.includes(left.id)) right.conflicts.push(left.id)
@@ -2091,7 +3157,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   /** 反思提升：原生重要性评分 + 访问次数，给出建议或自动提升。 */
   async function reflect(current, active, now) {
     const need = Math.max(1, active.maintenance.promoteAccessCount)
-    const candidates = current.items.filter((item) => item.status === 'active')
+    const candidates = current.items.filter((item) => item.status === 'active' && !item.record && !item.source?.orchestra)
     if (candidates.length === 0) return { changed: 0, note: '没有可反思的条目', suggestions: [] }
     const scores = await nativeCore.importance(candidates.map(toImportanceInput), now / 1000)
     const suggestions = []
@@ -2138,7 +3204,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       byLayer[item.layer] = (byLayer[item.layer] ?? 0) + 1
       byType[item.type] = (byType[item.type] ?? 0) + 1
       byStatus[item.status] = (byStatus[item.status] ?? 0) + 1
-      if (item.type === 'note' && item.notebook !== null) byNotebook[item.notebook] = (byNotebook[item.notebook] ?? 0) + 1
+      const notebook = catalogNotebook(item)
+      if (notebook !== null && item.duplicateOf == null && item.supersededBy == null) byNotebook[notebook] += 1
       importanceSum += item.importance
       if (newest === null || item.updatedAt > newest) newest = item.updatedAt
       if (oldest === null || item.createdAt < oldest) oldest = item.createdAt
@@ -2222,7 +3289,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     payload = hook.input.payload
     mode = hook.input.mode === 'replace' ? 'replace' : 'merge'
     const originalPayload = payload
-    const current = await ensureLoaded()
+    const previous = await ensureLoaded()
+    const current = clone(previous)
     const active = settings()
     const incoming = Array.isArray(payload?.items) ? payload.items : []
     if (incoming.length === 0) throw createError('EMPTY_IMPORT', '导入内容里没有 items')
@@ -2230,41 +3298,128 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     let skipped = 0
     let ttlFilled = 0
     const existingIds = new Set(current.items.map((item) => item.id))
-    // replace 模式也不能借导入覆盖受保护的不可变层条目。
-    const protectedIds = mode === 'replace'
-      ? new Set(current.items
-        .filter((item) => layerInfo(item.layer).immutable && !active.write.allowImmutableEdit)
-        .map((item) => item.id))
-      : null
+    const protectedItems = current.items.filter((item) => item.source?.orchestra || item.pinned || layerInfo(item.layer).immutable)
+    const protectedIds = new Set(protectedItems.map((item) => item.id))
+    const idMap = new Map()
+    const evidenceMap = new Map()
+    const incomingIds = new Set()
+    const now = new Date().toISOString()
     for (const candidate of incoming) {
       const normalized = normalizeItem(candidate)
       if (normalized === undefined) {
         skipped += 1
         continue
       }
-      if (protectedIds !== null && protectedIds.has(normalized.id)) {
+      const sourceId = normalized.id
+      if (ambiguousItemIds.has(sourceId) || incomingIds.has(sourceId) || (layerInfo(normalized.layer).immutable && !active.write.allowImmutableEdit)
+        || (mode === 'replace' && protectedIds.has(sourceId))) {
+        if (protectedIds.has(sourceId)) idMap.set(sourceId, sourceId)
         skipped += 1
         continue
       }
-      if (mode !== 'replace' && existingIds.has(normalized.id)) normalized.id = newId()
+      incomingIds.add(sourceId)
+      if ((mode !== 'replace' && existingIds.has(sourceId)) || /^orch_/u.test(sourceId)) normalized.id = newId()
       existingIds.add(normalized.id)
-      normalized.source = { ...normalized.source, kind: 'import' }
+      idMap.set(sourceId, normalized.id)
+      normalized.source = normalizeSource({ kind: 'import', workspace: normalized.source.workspace })
+      if (normalized.record) {
+        let shape
+        try {
+          shape = validateRecord(recordPayload(normalized.record))
+        } catch {
+          idMap.delete(sourceId)
+          skipped += 1
+          continue
+        }
+        const profile = typeof normalized.record.profile === 'string' ? normalized.record.profile : 'default'
+        const projectId = typeof normalized.record.projectId === 'string' && normalized.workspace ? normalized.record.projectId : null
+        if (shape.scope === 'session' || (shape.scope === 'project' && projectId === null)) {
+          idMap.delete(sourceId)
+          skipped += 1
+          continue
+        }
+        const originalEvidence = payload?.meta?.records?.evidence ?? {}
+        const evidenceRefs = shape.evidenceRefs.flatMap((ref) => {
+          if (!Object.hasOwn(originalEvidence, ref) || typeof originalEvidence[ref]?.quote !== 'string') return []
+          const identity = JSON.stringify([profile, projectId, ref])
+          if (evidenceMap.has(identity)) return evidenceMap.get(identity)
+          const evidenceRef = `ev_${randomUUID()}`
+          evidenceMap.set(identity, evidenceRef)
+          const quote = originalEvidence[ref].quote.slice(0, 2000)
+          recordsMeta(current).evidence[evidenceRef] = {
+            ref: evidenceRef, profile, projectId, sessionId: null, turnId: null, workspace: normalized.workspace,
+            actor: 'import', role: 'import', quote, hash: recordHash(quote), at: now, global: false,
+            verification: 'unknown',
+          }
+          return evidenceRef
+        })
+        shape = { ...shape, evidenceRefs }
+        normalized.record = {
+          ...shape, scopeId: JSON.stringify(shape.scope === 'global' ? [profile, 'global'] : [profile, 'project', projectId]),
+          profile, projectId, sessionId: null, turnId: null, parentItemId: normalized.record.parentItemId ?? null,
+          state: 'candidate', authority: 'proposal', verification: 'unknown', revision: 1, actor: 'import', at: now,
+          hash: recordHash(shape), history: [],
+        }
+        normalized.status = 'archived'
+        normalized.title = truncate(shape.summary, MAX_TITLE)
+        normalized.content = `${shape.summary}\n${JSON.stringify(shape.payload, null, 2)}`
+        normalized.key = null
+        normalized.type = RECORD_NOTEBOOKS[shape.kind] ? 'note' : 'memory'
+        normalized.notebook = RECORD_NOTEBOOKS[shape.kind] ?? (shape.scope === 'project' ? 'project' : null)
+        normalized.pinned = false
+        normalized.version = 1
+      }
       if (normalizeImportedTtl(normalized, active)) ttlFilled += 1
       imported.push(normalized)
     }
-    if (mode === 'replace') {
-      const keep = current.items.filter((item) => layerInfo(item.layer).immutable && !active.write.allowImmutableEdit)
-      const replaced = new Map(keep.map((item) => [item.id, item]))
-      for (const item of imported) replaced.set(item.id, item)
-      current.items = [...replaced.values()]
-    } else {
-      current.items = [...current.items, ...imported]
+    const base = mode === 'replace' ? protectedItems : current.items
+    const identities = new Map()
+    const identityOf = (item, parentId = item.record?.parentItemId) => recordHash([item.record.scopeId, item.record.kind, item.record.key, parentId])
+    for (const item of base) if (item.record) identities.set(identityOf(item), item.id)
+    const byId = new Map([...base, ...imported].map((item) => [item.id, item]))
+    const accepted = []
+    const remapDuplicates = new Map()
+    for (const item of [...imported].sort((left, right) => Number(left.record?.kind === 'process') - Number(right.record?.kind === 'process'))) {
+      const record = item.record
+      if (record?.kind === 'process') {
+        const id = idMap.get(record.parentItemId) ?? record.parentItemId
+        const parent = byId.get(remapDuplicates.get(id) ?? id)
+        if (parent?.record?.kind !== 'project' || parent.record.scopeId !== record.scopeId || parent.record.key !== record.payload.parentKey) {
+          skipped += 1
+          continue
+        }
+        record.parentItemId = parent.id
+      }
+      if (record) {
+        const identity = identityOf(item)
+        const duplicate = identities.get(identity)
+        if (duplicate) {
+          remapDuplicates.set(item.id, duplicate)
+          skipped += 1
+          continue
+        }
+        identities.set(identity, item.id)
+      }
+      accepted.push(item)
     }
-    reindexAll()
+    const available = new Set([...base, ...accepted].map((item) => item.id))
+    const remap = (id) => {
+      const target = idMap.get(id) ?? id
+      const canonical = remapDuplicates.get(target) ?? target
+      return available.has(canonical) ? canonical : null
+    }
+    for (const item of accepted) {
+      item.refs = [...new Set(item.refs.map(remap).filter(Boolean))]
+      item.supersedes = [...new Set(item.supersedes.map(remap).filter(Boolean))]
+      item.supersededBy = remap(item.supersededBy)
+      item.conflicts = [...new Set(item.conflicts.map(remap).filter(Boolean))]
+      item.duplicateOf = remap(item.duplicateOf) ?? undefined
+    }
+    current.items = [...base, ...accepted]
     if (payload?.settings !== undefined && mode === 'replace') current.settings = normalizeSettings(payload.settings)
-    audit('import', `导入 ${imported.length} 条（跳过 ${skipped}${ttlFilled > 0 ? `，补全保鲜期 ${ttlFilled}` : ''}）`, 'user')
-    await persist()
-    const summary = { imported: imported.length, skipped, ttlFilled, mode }
+    if (active.privacy.auditLog !== false) current.audit.push({ at: now, actor: 'user', action: 'import', detail: `导入 ${accepted.length} 条（跳过 ${skipped}）` })
+    await commitRecordState(previous, current)
+    const summary = { imported: accepted.length, skipped, ttlFilled, mode }
     await writeHooks.runAfter({
       action: 'import',
       actor: 'user',
@@ -2291,9 +3446,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
    * promptDigest 只要文本；injectionStats 还要每层 token 明细，两者共用这一份结果，
    * 避免 UI 看到的预算与实际注入的不是同一套算法。
    */
-  function buildDigest(now = Date.now(), workspace = undefined, options = {}) {
+  function buildDigest(now = Date.now(), workspace = undefined, options = {}, active = settings()) {
     const current = currentState()
-    const active = settings()
     const template = activeTemplate(active)
     const baseBudget = promptBudget(active)
     // 啸春 2026-11-09：长期记忆要「时刻完整」。默认全量注入——所有启用层的
@@ -2308,10 +3462,19 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       && active.prompt.inject !== false
       && (fullInject || budget.topN > 0)
     // 当轮上下文 → 查询词：让注入跟着「现在在干什么」走，而不是永远按重要度排。
+    const scope = options.scope
+    const scopedPresentation = scope != null && options.scopedPresentation === true
+    // A single synchronous assembly can reuse filesystem observations about
+    // a path. Re-resolve on the next assembly or direct read after redirects.
+    const workspaces = new Map()
+    const resolveWorkspace = (raw) => {
+      if (!workspaces.has(raw)) workspaces.set(raw, canonicalWorkspace(raw))
+      return workspaces.get(raw)
+    }
     const queryText = typeof options.query === 'string' && options.query !== ''
       ? options.query
-      : turnContextText(now)
-    const empty = {
+      : turnContextText(now, scope)
+    const empty = () => ({
       enabled,
       text: '',
       preview: '',
@@ -2344,8 +3507,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         chars: 0,
         percent: 0,
       })),
-    }
-    if (!enabled) return empty
+    })
+    if (!enabled) return empty()
+    const userQuery = scopedPresentation && !fullInject ? turnContextText(now, scope, true) : ''
+    const focusTerms = userQuery === '' ? null
+      : [...expandQueryTokens(tokenize(userQuery))].filter((word) => !QUERY_STOP_TOKENS.has(word))
     const configuredImmutable = hasTemplateLayers(template)
     const templateEntries = []
     if (configuredImmutable) {
@@ -2364,39 +3530,54 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
     }
     const candidates = current.items.filter((item) => {
+      if (item.type !== 'memory') return false
+      if (item.migration?.category && !item.migration.retention
+        && ['persona', 'event', 'pitfall', 'reference', 'skill', 'asset'].includes(item.migration.category)) return false
+      if (scope != null) {
+        if (item.record != null || !isUsable(item, now) || !layerEnabled(active, item.layer)
+          || !noteAvailable(item, scope, itemMap, now, resolveWorkspace)) return false
+        if (focusTerms !== null && item.pinned !== true && !TEMPLATE_LAYER_IDS.includes(item.layer)) {
+          if (focusTerms.length === 0) return false
+          const terms = digestCorpusTokens(item)
+          if (!focusTerms.some((word) => terms.has(word))) return false
+        }
+        return true
+      }
       if (item.status !== 'active' && item.status !== 'conflicted') return false
       if (item.duplicateOf !== null && item.duplicateOf !== undefined) return false
       if (item.supersededBy !== null && item.supersededBy !== undefined) return false
       if (isExpiredItem(item, now)) return false
       if (!layerEnabled(active, item.layer)) return false
       // 2026-11-09 啸春要求：长期记忆要时刻完整。未指定 workspace（null/undefined）时不再按 workspace 排除任何记忆。
-      if (workspace != null && item.workspace !== null && item.workspace !== workspace) return false
-      if (item.type !== 'memory') return false
+      if (scope == null && workspace != null && item.workspace !== null && item.workspace !== workspace) return false
       // 2026-11-09：模板自带 L0/L1/L3 时，数据库里的同层记忆也照样注入（原先会被整层屏蔽）。
       return true
     })
-    const queryTokens = selectQueryTokens(queryText, candidates)
-    const stats = queryTokens.size > 0 ? corpusStats(candidates) : undefined
-    const scored = candidates.map((item) => ({
-      item,
-      relevance: queryRelevance(item, queryTokens, stats),
-      matched: matchedQueryTokens(item, queryTokens),
-      score: scoreItem(item, queryTokens, active, now, stats),
-    }))
+    const queryTokens = selectQueryTokens(queryText, candidates, digestCorpusTokens)
+    const stats = queryTokens.size > 0 ? corpusStats(candidates, digestCorpusTokens) : undefined
+    const relevanceFor = digestScorer(queryTokens, stats)
+    const scored = candidates.map((item) => {
+      const relevance = relevanceFor(item)
+      return {
+        item, relevance,
+        matched: matchedQueryTokens(item, queryTokens, digestCorpusTokens),
+        score: scoreItem(item, relevance, active, now),
+      }
+    })
     // 伪相关反馈：先用原查询排一遍，把最像的那条里的罕见词当作「用户其实想找的东西」
     // 再加回查询里。同义、换说法造成的缺口，靠这一层能拉回一部分，不用上向量。
     if (PRF_ENABLED && stats !== undefined && scored.length > 1) {
       const seed = [...scored].sort((left, right) => right.relevance - left.relevance)[0]
       if (seed !== undefined && seed.relevance >= PRF_SEED_MIN) {
-        const extra = feedbackTokens(seed.item, queryTokens, stats)
+        const extra = feedbackTokens(seed.item, queryTokens, stats, digestCorpusTokens)
         if (extra.size > 0) {
-          const expanded = new Set([...queryTokens, ...extra])
+          const expandedRelevance = digestScorer(new Set([...queryTokens, ...extra]), stats)
           for (const entry of scored) {
             // 排序用扩展后的分；「命中」标记仍然只看原查询，
             // 不然反馈词会把一堆条目抬到同一档，标记就分不出高低了。
             entry.relevanceRaw = entry.relevance
-            entry.relevance = queryRelevance(entry.item, expanded, stats)
-            entry.score = scoreItem(entry.item, expanded, active, now, stats)
+            entry.relevance = expandedRelevance(entry.item)
+            entry.score = scoreItem(entry.item, entry.relevance, active, now)
           }
         }
       }
@@ -2404,8 +3585,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     // 关系图谱：词面没救的条目，如果跟最相关那几条讲的是同一件事，顺着边抬进来。
     // 两条边来源：本轮候选内的词面余弦，以及库里的手工关联（人工判定，权重由人/模型给）。
     if (GRAPH_ENABLED && active.retrieval?.graph !== false) {
-      const manual = manualEdgeIndex(new Set(candidates.map((item) => item.id)))
-      applyGraphBonus(scored, graphEdgeIndex(candidates, stats), manual)
+      const manual = manualEdges.size === 0 ? undefined : manualEdgeIndex(new Set(candidates.map((item) => item.id)))
+      applyGraphBonus(scored, graphEdgeIndex(candidates, stats, digestCorpusTokens), manual)
     }
     // 命中门槛不能只看绝对值：一句无关的话也可能碰上一两个通用词，
     // 于是「每条都标命中」。用候选集自身的中位数当背景，只有明显高于背景的才算命中。
@@ -2422,8 +3603,12 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const indexCount = chosen.filter((entry) => entry.item.indexMode === true).length
     // 指针要写清「细节在哪条记事本里」，标题现查即可（条目都在库里）。
     const noteTitleMap = new Map()
-    for (const candidate of current.items) {
-      if (candidate.type === 'note') noteTitleMap.set(candidate.id, candidate.title)
+    if (indexCount > 0 || !options.presentationOnly) {
+      for (const candidate of current.items) {
+        if (candidate.type !== 'note') continue
+        if (scope != null && !noteAvailable(candidate, scope, itemMap, now, resolveWorkspace)) continue
+        noteTitleMap.set(candidate.id, candidate.title)
+      }
     }
     // 空库也要注入模板头部：否则新会话只剩工具描述，模型不知道有长期记忆可用。
     const coldStart = chosen.length === 0 && templateEntries.length === 0
@@ -2452,7 +3637,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       let pointer = ''
       if (indexMode) {
         body = truncate(raw.replace(/\s+/g, ' ').trim(), INDEX_BODY_MAX_CHARS)
-        const refs = Array.isArray(item.refs) ? item.refs : []
+        const refs = Array.isArray(item.refs) ? item.refs.filter((id) => scope == null || noteTitleMap.has(id)) : []
         if (refs.length > 0) {
           pointer = `（详见：${refs.map((id) => `「${noteTitleMap.get(id) ?? id}」（${id}）`).join('、')}）`
         }
@@ -2462,33 +3647,57 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
       const mark = `${hit ? '·命中' : ''}${indexMode ? '·索引' : ''}`
       lines.push(`- [${item.layer}·重要度${item.importance}${mark}] ${item.title}：${body}${pointer}`)
-      lineMeta.push({ id: item.id, title: item.title, layer: item.layer, importance: item.importance, source: 'memory', relevance: relevanceRaw ?? relevance, matched, indexMode, refs: Array.isArray(item.refs) ? item.refs : [] })
+      lineMeta.push({ id: item.id, title: item.title, layer: item.layer, importance: item.importance, source: 'memory', relevance: relevanceRaw ?? relevance, matched, indexMode, refs: Array.isArray(item.refs) ? item.refs.filter((id) => scope == null || noteTitleMap.has(id)) : [] })
     }
-    const headerParts = coldStart
-      ? [
-          template.header,
-          '（当前没有已保存的相关条目。遇到值得跨会话保留的事实、偏好或决策时，请用 memory_write 保存，并填写保鲜期。）',
-        ]
-      : [template.header]
+    const templateHeader = scopedPresentation && template.id === 'default' ? '' : template.header
+    const headerParts = [templateHeader]
+    if (coldStart && !scopedPresentation) {
+      headerParts.push('（当前没有已保存的相关条目。）')
+    }
     // 有索引条目就说一句：指针行只给位置，细节按需再取。
     if (indexCount > 0) {
-      headerParts.push('（标「·索引」的条目只留一行要点，细节在关联记事本里；需要细节时用 memory_get(条目 id) 取全文。）')
+      headerParts.push('（标「·索引」的条目只展示要点，全文保存在关联记事本。）')
     }
     const header = headerParts.filter((part) => part !== '').join('\n')
-    let text = [header, ...lines].filter((part) => part !== '').join('\n')
+    let text
     let truncated = false
-    if (fullInject && text.length > FULL_INJECT_HARD_MAX) {
+    const limit = fullInject ? FULL_INJECT_HARD_MAX : budget.maxChars
+    const omitted = []
+    if (scope != null && limit > 0) {
+      let size = Math.min(header.length, limit)
+      for (let index = 0; index < lines.length; index += 1) {
+        if (size + lines[index].length + 1 <= limit) {
+          size += lines[index].length + 1
+          continue
+        }
+        omitted.push(lineMeta[index].id)
+        lines.splice(index, 1)
+        lineMeta.splice(index, 1)
+        index -= 1
+      }
+      text = [header.length <= limit ? header : '', ...lines].filter(Boolean).join('\n')
+      truncated = omitted.length > 0
+    } else {
+      text = [header, ...lines].filter(Boolean).join('\n')
+    }
+    if (scope == null && fullInject && text.length > FULL_INJECT_HARD_MAX) {
       // 这不是常规裁剪：只有单条异常大的正文才会碰到。亮了就说明库里有东西
       // 该拆分了，交给 UI 和 diagnostics 显示，不静默吞。
       text = `${text.slice(0, Math.max(0, FULL_INJECT_HARD_MAX - 1))}…`
       truncated = true
-    } else if (!fullInject && budget.maxChars > 0 && text.length > budget.maxChars) {
+    } else if (scope == null && !fullInject && budget.maxChars > 0 && text.length > budget.maxChars) {
       text = `${text.slice(0, Math.max(0, budget.maxChars - 1))}…`
       truncated = true
     }
     // 记事本目录放在截断之后拼接：它是「去哪查」的地图，不能被正文裁掉。
-    const notesIndex = notesIndexText(current, workspace, now)
-    if (notesIndex.text !== '') text = `${text}\n\n${notesIndex.text}`
+    const notesIndex = notesIndexText(current, workspace, now, scope, itemMap, resolveWorkspace)
+    if (notesIndex.text !== '' && (scope == null || limit <= 0 || text.length + notesIndex.text.length + 2 <= limit)) {
+      text = `${text}\n\n${notesIndex.text}`
+    }
+    if (options.presentationOnly) {
+      return { text, header, notesIndex: notesIndex.text, lines: lineMeta, omitted,
+        chunks: lines.map((line, index) => ({ ...lineMeta[index], text: line })) }
+    }
     const headerTokens = estimateTokens(header)
     const lineTokens = lines.map((line) => estimateTokens(line))
     const lineTokenSum = lineTokens.reduce((sum, value) => sum + value, 0)
@@ -2497,7 +3706,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       ? 0
       : Math.min(100, Math.round((headerTokens / totalTokens) * 1000) / 10)
     // 截断可能切掉半行：按剩余预算等比例折算，保证每层之和 ≈ 实际注入。
-    const scale = truncated && lineTokenSum > 0
+    const scale = scope == null && truncated && lineTokenSum > 0
       ? Math.max(0, totalTokens - Math.min(headerTokens, totalTokens)) / lineTokenSum
       : 1
     const byLayer = new Map(LAYERS.map((layer) => [layer.id, {
@@ -2571,11 +3780,125 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       headerPercent,
       lines: lineStats,
       layers,
+      ...(scope != null && { omitted, header, chunks: lines.map((text, index) => ({ ...lineMeta[index], text })) }),
     }
+  }
+
+  function collectRoute(scope, options, active) {
+    currentState()
+    const now = options.now ?? Date.now()
+    const context = scope ?? hostScope({}, active)
+    const query = typeof options.query === 'string' ? options.query : turnContextText(now, context, true)
+    const items = active.enabled === false ? [] : [...structuredItems.values()]
+    return routeContext(items, context, active, { ...options, now, query, byId: itemMap }, resolveRecordEvidence)
+  }
+
+  function memoryContext(scope, options = {}) {
+    const active = settings()
+    const context = scope ?? hostScope({}, active)
+    const result = collectRoute(context, options, active)
+    const lastCompleted = context.sessionId == null || !context.authorized ? null : lastCompletedTraces.get(scopeKey(context))
+    return {
+      ...result,
+      trace: {
+        ...renderRoute(result, active, FULL_INJECT_HARD_MAX).trace,
+        routing: active.enhancement.mode,
+        adherence: adherenceFor(result, context),
+        ...(lastCompleted != null && { lastCompleted: clone(lastCompleted) }),
+      },
+    }
+  }
+
+  async function memoryContextWithEvidence(resolveScope, options = {}) {
+    const started = Date.now()
+    const active = settings()
+    const scope = resolveScope()
+    const result = memoryContext(scope, options)
+    const recent = result.project?.recent ?? []
+    const exposed = [
+      ...result.rules, ...result.conflicts, ...result.evidence, ...result.trace.overridden,
+      result.project, ...(result.projectChoices?.items ?? []), ...recent, result.skills.selected, ...result.skills.candidates, ...result.assets,
+    ]
+    const records = new Map(exposed.flatMap((entry) => {
+      const item = itemMap.get(entry?.id)
+      return item == null ? [] : [[item.id, item]]
+    }))
+    const validateScope = () => {
+      const currentScope = resolveScope()
+      if (settings() !== active || scopeKey(currentScope) !== scopeKey(scope)
+        || currentScope.authorized !== scope.authorized || currentScope.writeAuthorized !== scope.writeAuthorized
+        || currentScope.turnId !== scope.turnId
+        || [...records].some(([id, item]) => itemMap.get(id) !== item || !noteAvailable(item, currentScope, itemMap)
+          || (!isExpiredItem(item, started) && isExpiredItem(item)))) {
+        throw recordError('REVISION_CONFLICT', '', '证据复核期间记忆或读取范围已变化，请重试', true)
+      }
+    }
+    const ids = new Set([
+      ...result.evidence.map(({ id }) => id), ...result.conflicts.map(({ id }) => id),
+      ...recent.map(({ id }) => id),
+    ])
+    const checked = new Map()
+    for (const id of ids) {
+      validateScope()
+      const record = records.get(id)?.record
+      if (!record?.evidenceRefs?.length) continue
+      const snapshot = resolveRecordEvidence(record.evidenceRefs, scope, isDescriptiveRecord(record))
+      checked.set(id, await recheckEvidenceList(snapshot, scope, record))
+    }
+    validateScope()
+    return {
+      ...result,
+      evidence: result.evidence.map((entry) => ({ ...entry, refs: checked.get(entry.id)?.evidence ?? entry.refs })),
+      conflicts: result.conflicts.map((entry) => ({ ...entry, evidence: checked.get(entry.id)?.evidence ?? entry.evidence })),
+      missingEvidence: [
+        ...result.missingEvidence.filter(({ id }) => !checked.has(id)),
+        ...[...checked].flatMap(([id, entry]) => entry.missingEvidence.map((gap) => ({ id, ...gap }))),
+      ],
+      ...(result.project && { project: { ...result.project, recent: recent.map((entry) => {
+        const proof = checked.get(entry.id)
+        return proof ? { ...entry, verification: evidenceVerification(proof) } : entry
+      }) } }),
+    }
+  }
+
+  function rememberRouteTrace(scope, result, shadow, route, promptText, captureAdmission) {
+    if (scope.sessionId == null || scope.turnId == null) return
+    const key = scopeKey(scope)
+    const previous = routeTraces.get(key)
+    const delivery = previous?.turnId === scope.turnId && previous.promptText === promptText
+      && previous.captureAdmission === captureAdmission ? previous.delivery : 'prepared'
+    routeTraces.set(key, { ...result, ...(shadow && { shadow }), turnId: scope.turnId, delivery, route, promptText, captureAdmission })
+    while (routeTraces.size > 100) routeTraces.delete(routeTraces.keys().next().value)
   }
 
   /** 提示词注入用的摘要文本。 */
   function promptDigest(now = Date.now(), workspace = null, options = {}) {
+    const scope = options.scope
+    if (scope != null) {
+      const active = settings()
+      if (active.enabled === false || active.prompt.inject === false) return ''
+      const legacy = buildDigest(now, scope.workspace, {
+        ...options, presentationOnly: true, scopedPresentation: active.enhancement.mode === 'scoped',
+      }, active)
+      if (active.enhancement.mode === 'legacy') return legacy.text
+      const result = collectRoute(scope, { now, full: active.prompt.fullInject !== false }, active)
+      const additional = (legacy.chunks ?? []).map(({ id, source, text }) => ({ id, source, text, hash: null, revision: null }))
+      if (legacy.header) additional.unshift({ text: legacy.header })
+      if (legacy.notesIndex) additional.push({ text: legacy.notesIndex })
+      const scoped = renderRoute(result, active, FULL_INJECT_HARD_MAX, additional)
+      scoped.trace.omitted.push(...(legacy.omitted ?? []))
+      scoped.trace.overflow ||= scoped.trace.omitted.length > 0
+      if (active.enhancement.mode === 'shadow') {
+        rememberRouteTrace(scope, {
+          mode: scope.contextMode, routing: 'legacy',
+          included: legacy.lines.map(({ id }) => ({ id, revision: null, hash: null })),
+          omitted: legacy.omitted ?? [],
+        }, scoped.trace, result, legacy.text, options.captureAdmission)
+        return legacy.text
+      }
+      rememberRouteTrace(scope, { ...scoped.trace, routing: 'scoped' }, null, result, scoped.text, options.captureAdmission)
+      return scoped.text
+    }
     const built = buildDigest(now, normalizeWorkspace(workspace), options)
     noteInjection(currentState(), built.lines.filter((line) => line.source === 'memory').map((line) => line.id))
     return built.text
@@ -2583,6 +3906,12 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
 
   /** 注入预算明细（UI 与 API 用）。 */
   function injectionStats(now = Date.now(), workspace = undefined, options = {}) {
+    if (options.scope != null) {
+      const trace = routeTraces.get(scopeKey(options.scope))
+      if (trace?.turnId !== options.scope.turnId) return null
+      const { route, promptText, captureAdmission, ...summary } = trace
+      return clone(summary)
+    }
     return buildDigest(now, workspace === undefined ? undefined : normalizeWorkspace(workspace), options)
   }
 
@@ -2595,28 +3924,171 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     return current.meta.capture
   }
 
+  function pendingVisible(entry, context) {
+    if (context === undefined) return true
+    if (context?.authorized !== true || !context.sessionId) return false
+    return entry.sessionId === context.sessionId && entry.profile === (context.profile ?? null)
+      && entry.projectId === (context.projectId ?? null) && entry.workspace === normalizeWorkspace(context.workspace)
+  }
+
+  function capturePending(input, current, context, trigger) {
+    if (input.pendingId === undefined) return undefined
+    const capture = captureState(current)
+    const entry = capture.pending.find((entry) => entry.id === input.pendingId)
+      ?? capture.completed.find((entry) => entry.id === input.pendingId)
+    if (entry === undefined || entry.trigger !== trigger || !pendingVisible(entry, context)) {
+      throw recordError('SCOPE_MISMATCH', '/pendingId', '该待办不可用或不属于本会话')
+    }
+    return entry
+  }
+
+  async function captureRecords(input, actor, context) {
+    const current = await ensureLoaded()
+    const active = settings()
+    if (active.autoCapture.enabled !== true) throw createError('CAPTURE_DISABLED', '自动记忆已在设置中关闭')
+    const allowed = ['records', 'pendingId', 'trigger', 'outcome', 'summary', 'mutationId']
+    for (const key of Object.keys(input)) {
+      if (!allowed.includes(key)) throw recordError('SCHEMA_INVALID', `/${key}`, '结构化捕获不接受旧参数或身份字段')
+    }
+    if (!CAPTURE_TRIGGERS.includes(input.trigger)) throw recordError('SCHEMA_INVALID', '/trigger', '未知捕获触发器')
+    const nothing = input.outcome === 'nothing'
+    const list = input.records ?? []
+    if (!Array.isArray(list) || (nothing && (list.length || !input.pendingId)) || (!nothing && list.length === 0)
+      || (input.outcome !== undefined && !['nothing', 'captured'].includes(input.outcome))) {
+      throw recordError('SCHEMA_INVALID', '/records', '请提交记录或明确确认一个无内容的待办')
+    }
+    if (context?.writeAuthorized !== true) throw recordError('SCOPE_MISMATCH', '/records', '缺少可信会话写入权限')
+    const maximum = active.autoCapture.maxFacts + active.autoCapture.maxNotes
+    if (list.length > maximum) throw recordError('SCHEMA_INVALID', '/records', `单次捕获上限为 ${maximum} 条`)
+    const keys = new Set()
+    for (const [index, entry] of list.entries()) {
+      if (typeof entry?.entryKey !== 'string' || !/^[\p{L}\p{N}._:-]{1,128}$/u.test(entry.entryKey)
+        || Object.hasOwn(Object.prototype, entry.entryKey) || keys.has(entry.entryKey)) {
+        throw recordError('SCHEMA_INVALID', `/records/${index}/entryKey`, '每项必须具有唯一的稳定 entryKey')
+      }
+      keys.add(entry.entryKey)
+    }
+    const pending = capturePending(input, current, context, input.trigger)
+    if (nothing && pending?.expectedKeys?.length && !pending.completedAt) {
+      throw recordError('SCHEMA_INVALID', '/outcome', '请重试待办中尚未完成的子项')
+    }
+    const namespace = pending?.id ?? context.toolCallId ?? input.mutationId ?? randomUUID()
+    if (pending && !pending.completedAt && !nothing && !pending.expectedKeys) {
+      const draft = clone(current)
+      draft.meta.capture.pending.find((entry) => entry.id === pending.id).expectedKeys = [...keys]
+      await commitRecordState(current, draft)
+    }
+    const results = []
+    const after = []
+    for (const [index, raw] of list.entries()) {
+      const { entryKey, ...entry } = raw
+      const hash = recordHash(entry)
+      const status = capturePending(input, currentState(), context, input.trigger)
+      const existing = status?.entries?.[entryKey]
+      let result
+      const prefix = `/records/${index}`
+      try {
+        if (existing?.receipt) {
+          if (existing.hash !== hash) throw recordError('IDEMPOTENCY_CONFLICT', '/entryKey', '本待办的子项已成功提交过')
+          result = { ...existing.receipt, outcome: 'replayed' }
+        } else {
+          if (status && (status.completedAt || !status.expectedKeys.includes(entryKey))) {
+            throw recordError('IDEMPOTENCY_CONFLICT', '/entryKey', '此子项不属于已登记的批次')
+          }
+          result = await writeRecord(entry, null, actor, context, {
+            pendingId: status?.id, entryKey, hash, mutationId: `capture:${recordHash([namespace, entryKey])}`,
+          })
+          if (result.after) {
+            after.push(result.after)
+            delete result.after
+          }
+        }
+      } catch (error) {
+        result = recordErrorResult(error, index)
+        result.errors = result.errors.map((entry) => ({ ...entry, path: `${prefix}${entry.path}` }))
+        if (status && !status.completedAt && status.expectedKeys.includes(entryKey) && !existing?.receipt) {
+          const before = currentState()
+          const draft = clone(before)
+          const saved = draft.meta.capture.pending.find((entry) => entry.id === status.id)
+          saved.entries ??= {}
+          saved.entries[entryKey] = { errors: result.errors }
+          await commitRecordState(before, draft)
+        }
+      }
+      results.push({ entryKey, ...result })
+    }
+    const before = currentState()
+    const final = capturePending(input, before, context, input.trigger)
+    if (final && !final.completedAt && (nothing || final.expectedKeys.every((key) => final.entries?.[key]?.receipt))) {
+      const draft = clone(before)
+      const capture = captureState(draft)
+      capture.pending = capture.pending.filter((entry) => entry.id !== final.id)
+      capture.completed.push({ ...clone(final), completedAt: new Date().toISOString() })
+      await commitRecordState(before, draft)
+    }
+    const visiblePending = captureState(currentState()).pending.filter((item) => pendingVisible(item, context)).length
+    const created = results.filter((row) => ['active', 'candidate'].includes(row.outcome))
+    const skipped = results.filter((row) => row.outcome === 'replayed')
+    return { mutationId: namespace, outcome: nothing ? 'nothing' : (results.some((result) => result.errors.length) ? 'partial' : 'captured'),
+      run: { trigger: input.trigger }, results, created, skipped, errors: results.flatMap((row) => row.errors), pending: visiblePending, after }
+  }
+
   /**
    * 记录一条即时信号。这里只入队，不写记忆；真正提取事实由智能体在
    * memory_capture 里决定，避免插件替模型猜测该记什么。
    */
   async function noteCaptureSignal(signal = {}) {
+    return serializeRecordWrite(() => observeCaptureSignal(signal))
+  }
+
+  async function observeCaptureSignal(signal) {
     const current = await ensureLoaded()
     const active = settings()
+    const draft = clone(current)
+    const result = enqueueCaptureSignal(draft, signal, active)
+    if (result.queued) await commitRecordState(current, draft)
+    return result
+  }
+
+  function enqueueCaptureSignal(draft, signal, active, artifact) {
+    if (signal.projection === true || signal.echo === true || signal.origin === 'memory-plugin' || (signal.role !== 'assistant' && isDoNotRemember(signal.text))) {
+      return { queued: false, reason: 'excluded' }
+    }
     if (active.autoCapture.enabled !== true || active.autoCapture.immediate !== true) {
       return { queued: false, reason: 'disabled' }
     }
     const trigger = CAPTURE_TRIGGERS.includes(signal.trigger) ? signal.trigger : 'manual'
+    if (!artifact && (trigger === 'artifact_verified' || signal.role === 'artifact')) {
+      return { queued: false, reason: 'unverified-artifact' }
+    }
     if (trigger === 'small_review' || trigger === 'large_review') {
       throw createError('INVALID_CAPTURE_TRIGGER', '即时信号不能使用回顾触发器')
     }
-    const capture = captureState(current)
-    const sessionId = typeof signal.sessionId === 'string' ? truncate(signal.sessionId, 120) : null
-    const turn = Number.isFinite(Number(signal.turn)) ? Number(signal.turn) : null
-    const text = clipText(String(signal.text ?? ''), 2000)
-    const duplicate = capture.pending.find((entry) => entry.trigger === trigger
+    const capture = captureState(draft)
+    const context = signal.context
+    const sessionId = context?.sessionId ?? (typeof signal.sessionId === 'string' ? truncate(signal.sessionId, 120) : null)
+    const turn = Number.isInteger(signal.turn) ? signal.turn : (Number.isInteger(context?.turnId) ? context.turnId : null)
+    const turnId = context?.turnId ?? turn
+    const workspace = normalizeWorkspace(context?.workspace ?? signal.workspace)
+    const profile = context?.profile ?? null
+    const projectId = context?.projectId ?? null
+    const rawText = String(signal.text ?? '')
+    const text = rawText.slice(0, 2000)
+    const suppliedEventId = signal.eventId ?? context?.eventId ?? signal.sequence
+    const role = ['user', 'assistant', 'tool', 'artifact', 'subagent'].includes(signal.role) ? signal.role : 'unknown'
+    const eventId = (typeof suppliedEventId === 'string' || Number.isSafeInteger(suppliedEventId)) ? String(suppliedEventId).slice(0, 240) : null
+    const meta = recordsMeta(draft)
+    const stream = profile && sessionId ? recordHash([profile, sessionId, projectId, workspace]) : null
+    const eventKey = stream && eventId ? recordHash([stream, eventId]) : null
+    const duplicate = eventKey === null ? capture.pending.find((entry) => entry.trigger === trigger
+      && entry.profile === profile && entry.workspace === workspace && entry.projectId === projectId
       && entry.sessionId === sessionId && entry.turn === turn
-      && (turn !== null || entry.text === text))
+      && (turn !== null || entry.text === text)) : meta.observations[eventKey]
     if (duplicate !== undefined) return { queued: false, duplicate: true, entry: duplicate }
+    const occupied = capture.pending.filter((entry) => entry.profile === profile && entry.sessionId === sessionId
+      && entry.workspace === workspace && entry.projectId === projectId).length
+    if (occupied >= clampInt(active.autoCapture.queueKeep, 1, 100, 20)) return { queued: false, reason: 'queue-full' }
+    const evidenceRef = stream && eventId && role !== 'unknown' ? `ev_${randomUUID()}` : null
     const entry = {
       id: `cap_${randomUUID().slice(0, 8)}`,
       trigger,
@@ -2624,13 +4096,144 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       at: new Date().toISOString(),
       sessionId,
       turn,
+      turnId,
+      workspace,
+      profile,
+      projectId,
+      evidenceRef,
       text,
     }
+    if (evidenceRef) {
+      meta.evidence[evidenceRef] = {
+        ref: evidenceRef, profile, projectId, sessionId, turnId, workspace, role, eventId,
+        seq: Number.isSafeInteger(signal.sequence) ? signal.sequence : null,
+        actor: typeof signal.actor === 'string' ? signal.actor.slice(0, 120) : role,
+        quote: text, hash: recordHash(rawText), at: entry.at,
+        global: evidenceScope(text, role),
+        verification: text.trim() ? 'verified' : 'unknown',
+        ...(artifact && { artifact }),
+      }
+    }
+    if (eventKey) {
+      meta.observations[eventKey] = { pendingId: entry.id, evidenceRef }
+      if (Number.isSafeInteger(signal.sequence)) meta.watermarks[stream] = Math.max(meta.watermarks[stream] ?? 0, signal.sequence)
+    }
     capture.pending.push(entry)
-    capture.pending = capture.pending.slice(-clampInt(active.autoCapture.queueKeep, 1, 100, 20))
     capture.lastSignalAt = entry.at
-    await persist()
     return { queued: true, entry }
+  }
+
+  function captureVerifiedArtifacts(draft, context, event, source, floor, configured) {
+    const start = Number(context.turnId)
+    if (event.data?.reason?.kind !== 'completed' || context.turnId == null || !Number.isSafeInteger(start)
+      || start < floor || start >= event.seq || event.seq - start > 512) return { queued: 0 }
+    const verifiers = draft.settings.enhancement.ruleVerifiers
+    if (!configured?.length) return { queued: 0 }
+    const events = source.read(start, event.seq)
+    if (events.length !== event.seq - start || events[0]?.type !== 'turn/start'
+      || events[0]?.data?.turn !== event.data.turn || events.some((entry, index) => entry?.seq !== start + index)) return { queued: 0 }
+    if (events.some((entry) => entry.type === 'user/message' && isDoNotRemember(sourceMessageFromEvent(entry)?.text))) return { queued: 0 }
+    const outcomes = verifiedToolOutcomes(events.filter((entry) => entry.data?.turn === event.data.turn))
+    if (outcomes.length === 0) return { queued: 0 }
+    let queued = 0
+    for (const candidate of configured) {
+      const item = itemMap.get(candidate.ruleId)
+      if (item?.record?.projectId !== context.projectId || item.record.profile !== context.profile
+        || !noteAvailable(item, context, itemMap)) continue
+      const verifier = artifactVerifier(item, verifiers, candidate)
+      if (!verifier || assessRule({ id: item.id, revision: item.record.revision }, verifier, outcomes, context, true).outcome !== 'passed') continue
+      const snapshot = artifactSnapshot(verifier, context, true)
+      if (snapshot.status !== 'verified') continue
+      const artifact = { ...candidate, fingerprint: snapshot.fingerprint, checkedAt: snapshot.checkedAt }
+      const result = enqueueCaptureSignal(draft, {
+        trigger: 'artifact_verified', role: 'artifact', actor: 'host-verifier', context,
+        eventId: `artifact:${recordHash([event.seq, candidate])}`, sequence: event.seq,
+        text: `${artifact.path} SHA-256 ${snapshot.fingerprint}\n${snapshot.verifiedExcerpt ?? ''}`,
+      }, draft.settings, artifact)
+      if (result.reason === 'queue-full') return { queued, reason: result.reason }
+      if (result.queued) queued += 1
+    }
+    return { queued }
+  }
+
+  function observeCaptureEvents(context, source) {
+    return serializeRecordWrite(async () => {
+      const current = await ensureLoaded()
+      const active = settings()
+      if (active.enabled === false || !active.autoCapture.enabled || !active.autoCapture.immediate
+        || context?.writeAuthorized !== true || !context.sessionId || !['agent', 'user'].includes(context.role)) {
+        return { consumed: 0, queued: 0, reason: 'disabled-or-unscoped' }
+      }
+      const event = source.liveEvent
+      const liveFloor = Number.isSafeInteger(source.ownFrom) && source.ownFrom >= 0 ? source.ownFrom : 0
+      if (event?.seq >= liveFloor) rememberDescriptiveSource(event, context)
+      if (!context.authorized) return { consumed: 0, queued: 0, reason: 'unscoped' }
+      if (typeof source.read !== 'function') {
+        const signal = captureSignalFromEvent(event, context)
+        const result = signal ? await observeCaptureSignal(signal) : null
+        return { consumed: 0, queued: result?.queued ? 1 : 0, reason: 'history-unavailable' }
+      }
+      const floor = Number.isSafeInteger(source.ownFrom) && source.ownFrom >= 0 ? source.ownFrom : 0
+      const end = source.end
+      if (!Number.isSafeInteger(end) || end < floor) return { consumed: 0, queued: 0, reason: 'invalid-range' }
+      const stream = recordHash([context.profile, context.sessionId, context.projectId, normalizeWorkspace(context.workspace)])
+      const saved = current.meta.records?.captureCursors?.[stream]
+      const initial = Number.isSafeInteger(event?.seq) && event.seq >= floor && event.seq < end ? event.seq : end
+      let nextSeq = saved ? Math.max(floor, saved.nextSeq) : initial
+      let turnId = saved ? saved.turnId ?? null : context.turnId ?? null
+      let artifactVerifiers = saved?.artifactVerifiers ?? []
+      if (nextSeq > end || (saved && nextSeq === end)) return { consumed: 0, queued: 0 }
+      const draft = clone(current)
+      const meta = recordsMeta(draft)
+      const first = nextSeq
+      let queued = 0
+      let reason
+      const events = source.read(first, Math.min(end, first + 128))
+      for (const entry of events) {
+        if (entry?.seq !== nextSeq || nextSeq >= end || nextSeq >= first + 128) break
+        if (entry.type === 'turn/start') {
+          turnId = String(entry.seq)
+          // Freeze the trusted verification binding during the live turn. Replay
+          // may finish it, but cannot attach a new verifier to a finished turn.
+          artifactVerifiers = event?.seq === entry.seq
+            ? active.enhancement.ruleVerifiers.flatMap((verifier) => {
+              const item = itemMap.get(verifier.itemId)
+              if (!verifier.artifact || item?.record?.projectId !== context.projectId || item.record.profile !== context.profile
+                || !artifactVerifier(item, [verifier])) return []
+              return [{ ruleId: verifier.itemId, revision: verifier.revision, verifier: verifier.version,
+                path: verifier.artifact.path, sha256: verifier.artifact.sha256, sequenceHash: recordHash(verifier.sequence) }]
+            }) : []
+        }
+        if (entry.type === 'turn/end') {
+          const artifacts = captureVerifiedArtifacts(draft, { ...context, turnId }, entry, source, floor, artifactVerifiers)
+          queued += artifacts.queued
+          if (artifacts.reason) {
+            reason = artifacts.reason
+            break
+          }
+          turnId = null
+          artifactVerifiers = []
+        }
+        rememberDescriptiveSource(entry, { ...context, turnId })
+        const signal = captureSignalFromEvent(entry, { ...context, turnId })
+        if (signal) {
+          const result = enqueueCaptureSignal(draft, signal, active)
+          if (result.reason === 'queue-full') {
+            reason = 'queue-full'
+            break
+          }
+          if (result.queued) queued += 1
+        }
+        nextSeq += 1
+      }
+      if (nextSeq !== first || !saved || queued > 0) {
+        captureState(draft)
+        meta.captureCursors ??= {}
+        meta.captureCursors[stream] = { nextSeq, turnId, ...(artifactVerifiers.length > 0 && { artifactVerifiers }) }
+        await commitRecordState(current, draft)
+      }
+      return { consumed: nextSeq - first, queued, remaining: end - nextSeq, ...(reason && { reason }) }
+    })
   }
 
   /**
@@ -2697,26 +4300,34 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
     }
     if (queued.length > 0) {
-      capture.pending = capture.pending.slice(-clampInt(cfg.queueKeep, 1, 100, 20))
       await persist()
     }
     return { queued }
   }
 
   /** 提示词里的自动记忆提醒：常驻一行规则，有队列时展开。 */
-  function capturePrompt(now = Date.now()) {
+  function capturePrompt(now = Date.now(), context, { includePending = true } = {}) {
     const current = currentState()
     const active = settings()
     if (active.autoCapture.enabled !== true) return ''
     const capture = captureState(current)
     const lines = [
-      '【自动记忆】当用户纠正你、要求你记住、表达明显满意/不满，或你自己发现答错时，调用 memory_capture。'
+      '【自动记忆】当用户纠正你、要求你记住、表达明显满意/不满，或你自己发现答错时，判断哪些信息值得保留。'
       + '事实写到哪一层、TTL 多长由你按内容判断；若这次判断形成了可复用的规则，把它作为 L4 学习层记忆写入。'
       + '笔记由代码按记事本去重。',
       '【能回答什么问题】每条记忆顺手写一句 questions：用他当时问法或下次会问的说法写（例如“怎么才能不把钱花超”），'
       + '只从原话与事实里抽，不要照着答案反推、不要写成标签。这句话检索时等价于第二个标题，写好了下次才找得到。',
     ]
-    const pending = capture.pending.slice(-5)
+    if (context?.writeAuthorized === true && context.sessionId != null) {
+      lines.push('【角色画像 / 事件观点】遇到值得以后回查的人物观察、事件经过或观点，可以录入 persona 或 event。'
+        + '同一人物或事件应沿用已有记录。只记录有来源、与当前对话相关的观察；把事件经过和观点分别填入 observation 与 opinion，观点归属填入 opinionBy。'
+        + '项目内容使用 project 作用域；没有授权项目时用 session。')
+      const recent = currentDescriptiveSources(context)
+      if (recent.length > 0) lines.push('本会话可引用的用户消息证据（用于角色画像、事件观点及踩坑笔记，最近的在末尾）：'
+        + recent.map((entry) => entry.ref).join('、'))
+    }
+    const visible = includePending ? capture.pending.filter((entry) => pendingVisible(entry, context)) : []
+    const pending = visible.slice(-5)
     if (pending.length > 0) {
       lines.push('待处理信号：')
       for (const entry of pending) {
@@ -2724,13 +4335,14 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           ? `（${entry.since.slice(0, 10)} 至 ${entry.until.slice(0, 10)}）`
           : ''
         const excerpt = entry.text === '' ? entry.reason : clipText(entry.text.replace(/\s+/g, ' '), 140)
-        lines.push(`- [${entry.id}] ${captureLabel(entry.trigger, 'zh')}${scope}：${excerpt}`)
+        const evidence = entry.evidenceRef ? `（证据 ${entry.evidenceRef}）` : ''
+        lines.push(`- [${entry.id}] ${captureLabel(entry.trigger, 'zh')}${scope}${evidence}：${excerpt}`)
       }
-      lines.push('回顾后用 memory_capture 提交事实/笔记，并传 pendingId 清除对应信号；没有可记的就传 outcome:"nothing"。')
+      lines.push('回顾后提交事实或笔记，并用 pendingId 关联对应信号；没有可记的就传 outcome:"nothing"。')
     }
-    const dueSmall = active.autoCapture.smallEnabled === true && capture.pending.some((entry) => entry.trigger === 'small_review')
-    const dueLarge = active.autoCapture.largeEnabled === true && capture.pending.some((entry) => entry.trigger === 'large_review')
-    if (dueSmall) lines.push('小时回顾：先用 memory_diff/memory_search 看窗口内的变化，再决定写入什么。')
+    const dueSmall = active.autoCapture.smallEnabled === true && visible.some((entry) => entry.trigger === 'small_review')
+    const dueLarge = active.autoCapture.largeEnabled === true && visible.some((entry) => entry.trigger === 'large_review')
+    if (dueSmall) lines.push('小时回顾：查看窗口内已知的变化，再决定写入什么。')
     if (dueLarge) lines.push('每日回顾：总结近期表现与反复出现的问题；值得长期保留的再写入 L4/L5。')
     return lines.join('\n')
   }
@@ -2739,7 +4351,17 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
    * 智能体显式提交捕获结果。事实必须自带 layer 与 TTL（可修改层），
    * 笔记只做代码去重；插件不会在这里替模型补内容或猜触发原因。
    */
-  async function capture(input = {}, actor = 'agent') {
+  async function capture(input = {}, actor = 'agent', options = {}) {
+    if (Object.hasOwn(input, 'records') || (strictRecords() && (actor === 'agent' || input.outcome === 'nothing'))) {
+      const output = await serializeRecordWrite(() => captureRecords(input, actor, options.context))
+      const { after, ...receipt } = output
+      for (const hook of after) await writeHooks.runAfter(hook)
+      return receipt
+    }
+    return serializeRecordWrite(() => captureLegacy(input, actor, options.context))
+  }
+
+  async function captureLegacy(input, actor, context) {
     const current = await ensureLoaded()
     const active = settings()
     if (active.autoCapture.enabled !== true) {
@@ -2748,22 +4370,27 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const trigger = CAPTURE_TRIGGERS.includes(input.trigger) ? input.trigger : 'manual'
     const maxFacts = clampInt(active.autoCapture.maxFacts, 1, 20, 6)
     const maxNotes = clampInt(active.autoCapture.maxNotes, 1, 20, 6)
-    const facts = Array.isArray(input.facts) ? input.facts.slice(0, maxFacts) : []
-    const notes = Array.isArray(input.notes) ? input.notes.slice(0, maxNotes) : []
+    const facts = Array.isArray(input.facts) ? input.facts : []
+    const notes = Array.isArray(input.notes) ? input.notes : []
+    if (facts.length > maxFacts || notes.length > maxNotes) throw recordError('SCHEMA_INVALID', '/facts', '捕获超过批次上限')
+    if (input.outcome === 'nothing' && (facts.length || notes.length)) throw recordError('SCHEMA_INVALID', '/outcome', 'nothing 不可与内容混用')
+    const pendingEntry = capturePending(input, current, context ?? (input.sessionId ? {
+      authorized: true, sessionId: input.sessionId, workspace: input.workspace, projectId: null, profile: null,
+    } : undefined), trigger)
     const capture = captureState(current)
     // 回顾成本：先量提醒块，再清待处理信号，否则量到的就是清空后的小块。
-    const promptTokens = promptCost(capturePrompt())
+    const promptTokens = promptCost(capturePrompt(Date.now(), context))
     const now = new Date().toISOString()
-    const sessionId = typeof input.sessionId === 'string' ? truncate(input.sessionId, 120) : null
-    const turn = Number.isFinite(Number(input.turn)) ? Number(input.turn) : null
+    const sessionId = context?.sessionId ?? (typeof input.sessionId === 'string' ? truncate(input.sessionId, 120) : null)
+    const turn = Number.isInteger(context?.turnId) ? context.turnId : Number.isInteger(input.turn) ? input.turn : null
     const created = []
     const updated = []
     const skipped = []
     const errors = []
     const threshold = clampNumber(active.autoCapture.noteDedupe, 0.5, 1, 0.92)
-    const workspace = normalizeWorkspace(input.workspace)
+    const workspace = normalizeWorkspace(context?.workspace ?? input.workspace)
 
-    for (const fact of facts) {
+    for (const [index, fact] of facts.entries()) {
       if (fact === null || typeof fact !== 'object') {
         errors.push({ kind: 'fact', reason: '条目不是对象' })
         continue
@@ -2779,18 +4406,20 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           questions: fact.questions,
           importance: fact.importance,
           key: fact.key,
-          workspace: fact.workspace ?? workspace,
-          quote: fact.reason ?? fact.quote,
+          workspace: context ? workspace : fact.workspace ?? workspace,
+          quote: pendingEntry?.text && fact.quote && pendingEntry.text.includes(fact.quote) ? fact.quote : (pendingEntry?.text || null),
+          rationale: fact.reason,
           sessionId,
           turn,
-        }, actor)
+        }, actor, { context })
         created.push({ kind: 'fact', id: item.id, layer: item.layer, title: item.title })
       } catch (error) {
-        errors.push({ kind: 'fact', title: clipText(fact.title ?? '', 80), error: message(error), code: error?.code ?? null })
+        errors.push({ kind: 'fact', index, path: `/facts/${index}${error?.code === 'TTL_REQUIRED' ? '/ttlDays' : error?.path ?? ''}`,
+          retryable: error?.retryable === true, title: clipText(fact.title ?? '', 80), error: message(error), code: error?.code ?? null })
       }
     }
 
-    for (const note of notes) {
+    for (const [index, note] of notes.entries()) {
       if (note === null || typeof note !== 'object') {
         errors.push({ kind: 'note', reason: '条目不是对象' })
         continue
@@ -2801,7 +4430,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         continue
       }
       const duplicate = findNoteDuplicate(current.items, {
-        notebook: note.notebook,
+        notebook: normalizeNotebook(note.notebook),
+        workspace: context ? workspace : normalizeWorkspace(note.workspace ?? workspace),
         content,
       }, threshold)
       if (duplicate !== undefined) {
@@ -2822,14 +4452,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           tags: note.tags,
           questions: note.questions,
           importance: note.importance,
-          workspace: note.workspace ?? workspace,
-          quote: note.reason ?? note.quote,
+          workspace: context ? workspace : note.workspace ?? workspace,
+          quote: pendingEntry?.text && note.quote && pendingEntry.text.includes(note.quote) ? note.quote : (pendingEntry?.text || null),
+          rationale: note.reason,
           sessionId,
           turn,
-        }, actor)
+        }, actor, { context })
         created.push({ kind: 'note', id: item.id, layer: item.layer, title: item.title, notebook: item.notebook })
       } catch (error) {
-        errors.push({ kind: 'note', title: clipText(note.title ?? '', 80), error: message(error), code: error?.code ?? null })
+        errors.push({ kind: 'note', index, path: `/notes/${index}${error?.path ?? ''}`,
+          retryable: error?.retryable === true, title: clipText(note.title ?? '', 80), error: message(error), code: error?.code ?? null })
       }
     }
 
@@ -2866,20 +4498,18 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
     if (trigger === 'small_review') capture.lastSmallReviewAt = now
     if (trigger === 'large_review') capture.lastLargeReviewAt = now
-    capture.pending = capture.pending.filter((entry) => {
-      if (typeof input.pendingId === 'string' && input.pendingId !== '') return entry.id !== input.pendingId
-      if (entry.trigger !== trigger) return true
-      return false
-    })
+    if (pendingEntry && errors.length === 0 && (input.outcome === 'nothing' || facts.length + notes.length > 0)) {
+      capture.pending = capture.pending.filter((entry) => entry.id !== pendingEntry.id)
+    }
     audit('capture', `自动记忆 ${captureLabel(trigger, 'zh')}：新建 ${created.length}，跳过 ${skipped.length}，失败 ${errors.length}`, actor)
     await persist()
     return {
-      run: { ...run, pending: capture.pending.length },
+      run: { ...run, pending: capture.pending.filter((entry) => pendingVisible(entry, context)).length },
       created,
       updated,
       skipped,
       errors,
-      pending: capture.pending.length,
+      pending: capture.pending.filter((entry) => pendingVisible(entry, context)).length,
     }
   }
 
@@ -2910,7 +4540,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   /** 内置 + 自定义模板；自定义模板由用户随时新增、编辑、删除、切换。 */
   function templates() {
     const active = settings()
-    return { active: activeTemplate(active).id, list: allTemplates(active) }
+    return { active: activeTemplate(active).id, list: clone(allTemplates(active)) }
   }
 
   async function saveTemplate(input = {}, actor = 'user') {
@@ -3007,7 +4637,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       ...counts,
       blocked: bucket.runs.filter((run) => (run.status === 'rejected' || run.status === 'needs_user') && run.enforced === true).length,
       needsUser: counts.needs_user,
-      pending: bucket.runs.filter((run) => run.enforced === true && !run.decision && (run.status === 'needs_user' || run.status === 'rejected')).length,
+      pending: bucket.runs.filter((run) => run.enforced === true && !run.structured && !run.decision
+        && (run.status === 'needs_user' || run.status === 'rejected')).length,
       tokens: {
         input: tokens.inputTokens,
         output: tokens.outputTokens,
@@ -3069,6 +4700,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const bucket = auditStore()
     const run = bucket.runs.find((candidate) => candidate.id === id)
     if (run === undefined) throw createError('AUDIT_NOT_FOUND', `找不到审计记录 ${id}`)
+    if (run.structured) throw createError('AUDIT_STRUCTURED_REVIEW', '请在记事本审核中处理这条结构化记录')
     const at = new Date().toISOString()
     const pending = run.enforced === true && (run.status === 'needs_user' || run.status === 'rejected')
 
@@ -3081,16 +4713,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           ...(run.proposed ?? {}),
           sessionId: run.sessionId ?? undefined,
           quote: run.sourceQuote ?? undefined,
-          source: {
-            kind: 'agent',
-            sessionId: run.sessionId ?? undefined,
-            quote: run.sourceQuote ?? undefined,
-          },
         }
         if (run.action === 'update' && typeof run.targetId === 'string') {
           const existing = current.items.find((candidate) => candidate.id === run.targetId)
           if (existing !== undefined) {
-            applied = await updateItem(run.targetId, patch, actor)
+            applied = await updateItem(run.targetId, patch, actor, { specialized: true })
           }
         }
         if (applied === undefined) {
@@ -3107,7 +4734,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
           if (adopted !== undefined) applied = adopted
         }
         if (applied === undefined) {
-          applied = await createItem(patch, 'agent')
+          applied = await createItem(patch, 'agent', { specialized: true })
         }
         run.appliedItemId = applied.id
         if (run.targetId === null) run.targetId = applied.id
@@ -3131,7 +4758,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (decision === 'reject' && typeof run.targetId === 'string'
       && (run.action !== 'update' || typeof run.appliedItemId === 'string')) {
       const item = current.items.find((candidate) => candidate.id === run.targetId)
-      if (item !== undefined && !layerInfo(item.layer).immutable) {
+      if (item !== undefined && !item.record && !item.source?.orchestra && !layerInfo(item.layer).immutable) {
         const before = clone(item)
         item.status = 'archived'
         item.validTo = at
@@ -3156,19 +4783,34 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     status,
     listItems,
     notesIndex,
+    legacyReview,
+    memoryContext,
+    memoryContextWithEvidence,
+    clearTurnContext,
+    finishTurnContext,
+    confirmPromptDelivery,
+    observeToolOutcome,
     searchItems,
     getItem,
-    resolveRefs: async (value) => {
+    getItemWithEvidence,
+    resolveRefs: async (value, context) => {
       const current = await ensureLoaded()
-      return resolveRefIds(value, current.items, null)
+      const workspace = normalizeWorkspace(context?.workspace)
+      return resolveRefIds(value, context ? current.items.filter((item) => !item.record && (item.workspace === workspace || item.workspace === null)) : current.items, null)
     },
-    stats: () => summarize(currentState(), settings()),
+    stats: (scope) => {
+      const current = currentState()
+      const active = settings()
+      return summarize(scope == null ? current : { items: current.items.filter((item) => noteAvailable(item, scope, itemMap)
+        && layerEnabled(active, item.layer) && !isExpiredItem(item)), meta: {} }, active)
+    },
     layers: () => LAYERS,
     notebooks: () => NOTEBOOK_LIST,
     auditList: (limit = 50) => currentState().audit.slice(-clampInt(limit, 1, 1000, 50)).reverse(),
     diff,
     searchPitfalls,
-    recordPitfall,
+    recordPitfall: (...args) => serializeRecordWrite(() => recordPitfall(...args)),
+    updatePitfall,
     checkPitfalls,
     meta: () => currentState().meta,
     writeHooks,
@@ -3185,23 +4827,33 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     injectionStats,
     // 自动记忆：只检测/排队，写入由 memory_capture 显式提交
     noteCaptureSignal,
-    tickCapture,
+    observeCaptureEvents,
+    tickCapture: (...args) => serializeRecordWrite(() => tickCapture(...args)),
     capturePrompt,
     capture,
     captureStats,
+    resolveRecordEvidence,
+    recordCandidates,
+    reviewRecord,
+    reviewRecordsBatch,
+    issueReviewEvidence,
+    convertLegacyRecord: async (id, input, actor = 'user', options = {}) => withRecordHooks(
+      await serializeRecordWrite(() => writeRecord(input, id, actor, options.context, { convertLegacy: true }))),
     usageStats,
     templates,
     saveTemplate,
     deleteTemplate,
     applyTemplate,
     consolidationCandidates,
-    applyConsolidation,
+    applyConsolidation: (...args) => serializeRecordWrite(() => applyConsolidation(...args)),
     // 写入审计 Hook
     auditStats,
+    descriptiveAuditPreview,
+    stageDescriptiveAudit,
     auditRuns,
-    recordAuditRun,
-    finishAuditRun,
-    decideAuditRun,
+    recordAuditRun: (...args) => serializeRecordWrite(() => recordAuditRun(...args)),
+    finishAuditRun: (...args) => serializeRecordWrite(() => finishAuditRun(...args)),
+    decideAuditRun: (...args) => serializeRecordWrite(() => decideAuditRun(...args)),
     // 检索/索引诊断
     searchStats: () => searchEngine.stats(),
     resetSearchStats: () => searchEngine.resetStats(),
@@ -3243,6 +4895,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       const merged = new Map()
       for (const link of Array.isArray(links) ? links : []) {
         const other = String(link?.id ?? '')
+        if (options.scope != null && !getItem(other, options.scope)) continue
         const weight = Number(link?.weight ?? 1)
         const previous = merged.get(other)
         if (previous === undefined) {
@@ -3268,14 +4921,20 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         }
       })
     },
-    linkItems: async (params = {}, actor = 'user') => {
+    linkItems: (params = {}, actor = 'user', options = {}) => serializeRecordWrite(async () => {
       const rawSource = String(params.sourceId ?? '')
       const rawTarget = String(params.targetId ?? '')
       if (rawSource === '' || rawTarget === '') throw relationError('需要 sourceId 与 targetId')
       if (typeof store.linkItems !== 'function') throw relationError('当前存储不支持人工关联')
       const items = (await ensureLoaded()).items
+      if (ambiguousItemIds.has(rawSource) || ambiguousItemIds.has(rawTarget)) throw relationError('条目 ID 对应多条记录')
       const source = findItemById(items, rawSource)
       const target = findItemById(items, rawTarget)
+      if (options.context) {
+        if (!source || !target) throw recordError('NOT_FOUND', '/id', '关联条目不可用')
+        assertLegacyTarget(source, options.context)
+        assertLegacyTarget(target, options.context)
+      }
       const sourceId = source?.id ?? rawSource
       const targetId = target?.id ?? rawTarget
       if (sourceId === targetId) throw relationError('不能把条目连到自己')
@@ -3286,7 +4945,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         const message = String(error?.message ?? error)
         // 存了但认不出来的条目，以存储层的判断为准；只把话讲得更清楚。
         if (/条目不存在/.test(message)) {
-          throw relationError(`${message}：请整段复制 id；如果 id 是从笔记正文里抄的，请用 memory_search 或 memory_notes 按标题找回真实 id`)
+          throw relationError(`${message}：请从当前可访问的条目中确认并完整复制 ID`)
         }
         throw error
       }
@@ -3296,14 +4955,22 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       recordLinkChange('link', sourceId, targetId, actor)
       await persist()
       return link
-    },
-    unlinkItems: async (params = {}, actor = 'user') => {
+    }),
+    unlinkItems: (params = {}, actor = 'user', options = {}) => serializeRecordWrite(async () => {
       const rawSource = String(params.sourceId ?? '')
       const rawTarget = String(params.targetId ?? '')
       if (rawSource === '' || rawTarget === '') throw relationError('需要 sourceId 与 targetId')
       const items = (await ensureLoaded()).items
-      const sourceId = findItemById(items, rawSource)?.id ?? rawSource
-      const targetId = findItemById(items, rawTarget)?.id ?? rawTarget
+      if (ambiguousItemIds.has(rawSource) || ambiguousItemIds.has(rawTarget)) throw relationError('条目 ID 对应多条记录')
+      const source = findItemById(items, rawSource)
+      const target = findItemById(items, rawTarget)
+      if (options.context) {
+        if (!source || !target) throw recordError('NOT_FOUND', '/id', '关联条目不可用')
+        assertLegacyTarget(source, options.context)
+        assertLegacyTarget(target, options.context)
+      }
+      const sourceId = source?.id ?? rawSource
+      const targetId = target?.id ?? rawTarget
       if (typeof store.unlinkItems !== 'function') throw relationError('当前存储不支持人工关联')
       const removed = await store.unlinkItems({ sourceId, targetId })
       if (removed > 0) {
@@ -3313,14 +4980,14 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         await persist()
       }
       return { removed }
-    },
+    }),
     // 写入
-    createItem,
-    updateItem,
-    resolveConflict,
-    deleteItems,
-    bulkAction,
-    runMaintenance,
+    createItem: (...args) => serializeRecordWrite(() => createItem(...args)),
+    updateItem: (...args) => serializeRecordWrite(() => updateItem(...args)),
+    resolveConflict: (...args) => serializeRecordWrite(() => resolveConflict(...args)),
+    deleteItems: (...args) => serializeRecordWrite(() => deleteItems(...args)),
+    bulkAction: (...args) => serializeRecordWrite(() => bulkAction(...args)),
+    runMaintenance: (...args) => serializeRecordWrite(() => runMaintenance(...args)),
     // 提示词注入：当轮上下文（用户消息/工具报错）用于召回重排
     noteTurnContext,
     turnContext: () => ({
@@ -3331,26 +4998,25 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }),
     // 数据
     exportData,
-    importData,
+    importData: (...args) => serializeRecordWrite(() => importData(...args)),
     promptDigest,
     // 设置
     // 注意：这里刻意不调用 currentState()。存储打开时要读 storage.backupKeep，
     // 而它拿设置会回调到这里；如果 getSettings 再去加载状态就会与 load 递归
     // （RangeError: Maximum call stack size exceeded）。启动时显式 await reload()。
     getSettings: () => clone(settings()),
-    replaceSettings: async (next) => {
+    replaceSettings: (next) => serializeRecordWrite(async () => {
       await ensureLoaded()
       currentState().settings = normalizeSettings(next)
       store.refreshPath?.()
       await persist()
-      return currentState().settings
-    },
-    reload: async () => {
-      state = undefined
-      itemMap = new Map()
+      return clone(currentState().settings)
+    }),
+    reload: () => serializeRecordWrite(async () => {
+      invalidateLoadedState()
       searchEngine.resetStats()
       return ensureLoaded()
-    },
+    }),
   }
   await api.reload()
   return api
@@ -3378,7 +5044,7 @@ function decorate(item) {
 function filterItems(items, options, active) {
   const layer = typeof options.layer === 'string' && LAYER_IDS.includes(options.layer) ? options.layer : undefined
   const type = ITEM_TYPES.includes(options.type) ? options.type : undefined
-  const notebook = NOTEBOOK_IDS.includes(options.notebook) ? options.notebook : undefined
+  const notebook = options.notebook
   // usable = 还能用的条目（active + conflicted），检索默认用它，避免"新写入的冲突条目搜不到"。
   const status = options.status === 'all' || options.status === 'usable'
     ? options.status
@@ -3396,7 +5062,9 @@ function filterItems(items, options, active) {
     if (workspace !== undefined && item.workspace !== null && item.workspace !== workspace) return false
     if (layer !== undefined && item.layer !== layer) return false
     if (type !== undefined && item.type !== type) return false
-    if (notebook !== undefined && item.notebook !== notebook) return false
+    if (options.excludeCatalog === true && catalogNotebook(item) !== null) return false
+    if (notebook != null && !matchesNotebook(item, notebook)) return false
+    if (options.projectId && projectIdOf(item, active) !== options.projectId) return false
     if (status === 'usable') {
       if (item.status !== 'active' && item.status !== 'conflicted') return false
       // 过期但尚未跑 cleanup 的条目不应再被检索/注入。
@@ -3436,8 +5104,7 @@ function sortItems(items, sort) {
 }
 
 /** 关键词加权打分。 */
-function scoreItem(item, queryTokens, active, now, stats = undefined) {
-  const relevance = queryRelevance(item, queryTokens, stats)
+function scoreItem(item, relevance, active, now) {
   const recency = recencyScore(item.updatedAt, active.retrieval.recencyHalfLifeDays, now)
   const importance = clampNumber(item.importance / 10, 0, 1, 0.5)
   const access = clampNumber(Math.log1p(item.accessCount ?? 0) / Math.log(11), 0, 1, 0)
@@ -3448,63 +5115,15 @@ function scoreItem(item, queryTokens, active, now, stats = undefined) {
 }
 
 /**
- * 词面相关度（0-1）：BM25 版的「查询词命中得分」。
- *
- * 早先是纯计数（标题×2 + 正文 + 标签×1.5，除以查询词数×2），所有词一视同仁，
- * 于是「一下」「这段」这种到处都有的词，和「灯塔」这种全库只有一条提过的词，
- * 分量一样重。改成 BM25：越少见的词权重越大（idf），长条目自动打折（长度归一），
- * 同一个词重复出现收益递减（tf 饱和）。最后除以「查询词全部打满」的上限，
- * 保持 0-1 的输出，好让 0.12 这个绝对阈值仍然有意义。
- */
-function queryRelevance(item, queryTokens, stats = undefined) {
-  if (queryTokens === undefined || queryTokens.size === 0) return 0
-  const titleTokens = tokenize(item.title)
-  const contentTokens = tokenize(item.content)
-  const tagTokens = tokenize(item.tags.join(' '))
-  const questionTokens = tokenize((item.questions ?? []).join(' '))
-  // 标题与「能回答什么问题」同属「这条在讲什么」的高权重面：同一个词不重复计分，
-  // 但两边任一对上就够了 —— 这样归一化分母不变，0.12 这个绝对阈值仍然有意义。
-  const strongTokens = new Set([...titleTokens, ...questionTokens])
-  if (stats === undefined) {
-    let titleHits = 0
-    let contentHits = 0
-    let tagHits = 0
-    for (const token of queryTokens) {
-      if (strongTokens.has(token)) titleHits += 1
-      if (contentTokens.has(token)) contentHits += 1
-      if (tagTokens.has(token)) tagHits += 1
-    }
-    return clampNumber((titleHits * 2 + contentHits + tagHits * 1.5) / (queryTokens.size * 2), 0, 1, 0)
-  }
-  const k1 = 1.2
-  const b = 0.75
-  const docLen = stats.lengths.get(item.id) ?? contentTokens.size
-  const avgLen = stats.avgLen > 0 ? stats.avgLen : 1
-  const norm = k1 * (1 - b + (b * docLen) / avgLen)
-  let raw = 0
-  let ceiling = 0
-  for (const token of queryTokens) {
-    const df = stats.df.get(token) ?? 0
-    if (df === 0) continue
-    const idf = Math.log(1 + (stats.n - df + 0.5) / (df + 0.5))
-    const tf = (strongTokens.has(token) ? 2 : 0) + (contentTokens.has(token) ? 1 : 0) + (tagTokens.has(token) ? 1.5 : 0)
-    if (tf > 0) raw += idf * ((tf * (k1 + 1)) / (tf + norm))
-    ceiling += idf * (k1 + 1)
-  }
-  if (ceiling === 0) return 0
-  return clampNumber(raw / ceiling, 0, 1, 0)
-}
-
-/**
  * 候选集的词频背景：条目数、平均长度、每个词出现在几条里。
  * 只在一轮里算一次，供 BM25 打分复用。
  */
-function corpusStats(candidates) {
+function corpusStats(candidates, corpusTokens) {
   const df = new Map()
   const lengths = new Map()
   let total = 0
   for (const item of candidates) {
-    const tokens = tokenize(searchableText(item))
+    const tokens = corpusTokens(item)
     lengths.set(item.id, tokens.size)
     total += tokens.size
     for (const token of tokens) df.set(token, (df.get(token) ?? 0) + 1)
@@ -3521,9 +5140,9 @@ function corpusStats(candidates) {
  * 查询词在条目里对上了几个（标题 + 正文 + 标签）。
  * 「·命中」需要的不只是相对分高，还要有足够的字面证据。
  */
-function matchedQueryTokens(item, queryTokens) {
+function matchedQueryTokens(item, queryTokens, corpusTokens) {
   if (queryTokens === undefined || queryTokens.size === 0) return 0
-  const haystack = tokenize(searchableText(item))
+  const haystack = corpusTokens(item)
   let matched = 0
   for (const token of queryTokens) if (haystack.has(token)) matched += 1
   return matched
@@ -3536,7 +5155,7 @@ function matchedQueryTokens(item, queryTokens) {
  * 而候选集本身很小（几十到几百条）。每条只留最近几条边，权重不到
  * GRAPH_EDGE_MIN 的不算——中文按二元组切词，不清洗的话整张图会连成一团。
  */
-function graphEdgeIndex(candidates, stats) {
+function graphEdgeIndex(candidates, stats, corpusTokens) {
   const adjacency = new Map()
   if (stats === undefined || candidates.length < 2) return adjacency
   const n = candidates.length
@@ -3544,7 +5163,7 @@ function graphEdgeIndex(candidates, stats) {
   const vectors = new Map()
   for (const item of candidates) {
     const weights = new Map()
-    for (const token of tokenize(searchableText(item))) {
+    for (const token of corpusTokens(item)) {
       const df = stats.df.get(token) ?? 0
       if (df < 2 || df > ceiling) continue
       weights.set(token, Math.log((n + 1) / (df + 1)) + 1)
@@ -3659,7 +5278,7 @@ function relevanceBar(relevances) {
  * 和几乎每条记忆都有的（中文单字、"用户""记忆"这类，谁都能蹭分）。
  * 只留「至少一条、但不到一半」的词，再按稀有度取前 32 个：真正在聊的东西浮上来。
  */
-function selectQueryTokens(text, candidates) {
+function selectQueryTokens(text, candidates, corpusTokens) {
   const raw = expandQueryTokens(tokenize(text))
   if (raw.size === 0 || candidates.length === 0) return new Set()
   // 超大库不在这里做全量 df：宁可退回重要度排序，也不把每次请求拖成几十毫秒。
@@ -3667,7 +5286,7 @@ function selectQueryTokens(text, candidates) {
   const ceiling = Math.max(2, Math.floor(candidates.length * QUERY_DF_RATIO))
   const df = new Map()
   for (const item of candidates) {
-    for (const token of tokenize(searchableText(item))) {
+    for (const token of corpusTokens(item)) {
       if (raw.has(token)) df.set(token, (df.get(token) ?? 0) + 1)
     }
   }
@@ -3687,10 +5306,10 @@ function selectQueryTokens(text, candidates) {
  * 目的是把「同义、换说法」的缺口拉回一点——他问「灯塔故事」，
  * 条目里写的是「那枚钥匙」，那就把「钥匙」也当查询词用一次。
  */
-function feedbackTokens(item, queryTokens, stats) {
+function feedbackTokens(item, queryTokens, stats, corpusTokens) {
   const ceiling = Math.max(2, Math.floor(stats.n * 0.1))
   const candidates = []
-  for (const token of tokenize(searchableText(item))) {
+  for (const token of corpusTokens(item)) {
     if (queryTokens.has(token)) continue
     if (QUERY_STOP_TOKENS.has(token)) continue
     // 单字太泛（「碗」「灯」之外多半是虚词或噪声），只拿两字以上的词。
@@ -3749,7 +5368,7 @@ function noteInjection(current, ids) {
   const previous = current.meta.injection
   const previousIds = Array.isArray(previous?.ids) ? previous.ids : []
   const same = previousIds.length === unique.length && unique.every((id, index) => previousIds[index] === id)
-  if (same) {
+  if (same && previous != null) {
     previous.at = new Date().toISOString()
     return
   }
@@ -3894,7 +5513,7 @@ function normalizeChangeRecord(raw) {
     itemId: truncate(raw.itemId, 64),
     title: truncate(String(raw.title ?? ''), 240),
     layer: LAYER_IDS.includes(raw.layer) ? raw.layer : '',
-    notebook: NOTEBOOK_IDS.includes(raw.notebook) ? raw.notebook : null,
+    notebook: STORED_NOTEBOOK_IDS.includes(raw.notebook) ? raw.notebook : null,
     changed,
     before: normalizeChangeSnapshot(raw.before),
     after: normalizeChangeSnapshot(raw.after),
@@ -3908,6 +5527,7 @@ function normalizeChangeSnapshot(raw) {
     id: truncate(String(raw.id ?? ''), 64),
     type: raw.type === 'note' ? 'note' : 'memory',
     version: clampInt(raw.version, 1, Number.MAX_SAFE_INTEGER, 1),
+    ...(Object.hasOwn(raw, 'workspace') && { workspace: normalizeWorkspace(raw.workspace) }),
   }
   for (const field of CHANGE_FIELDS) {
     if (!(field in raw)) continue
@@ -3920,7 +5540,7 @@ function normalizeChangeSnapshot(raw) {
     } else if (field === 'questions') {
       out.questions = Array.isArray(raw.questions) ? raw.questions.filter((question) => typeof question === 'string').slice(0, MAX_QUESTIONS) : []
     } else if (field === 'notebook') {
-      out.notebook = NOTEBOOK_IDS.includes(raw.notebook) ? raw.notebook : null
+      out.notebook = STORED_NOTEBOOK_IDS.includes(raw.notebook) ? raw.notebook : null
     } else if (field === 'title') {
       out.title = truncate(String(raw.title ?? ''), 240)
     } else {
@@ -3949,12 +5569,18 @@ function normalizeCaptureStore(raw) {
         reason: truncate(String(entry.reason ?? ''), 200),
         at: isoOr(entry.at, new Date().toISOString()),
         sessionId: typeof entry.sessionId === 'string' ? truncate(entry.sessionId, 120) : null,
-        turn: Number.isFinite(Number(entry.turn)) ? Number(entry.turn) : null,
+        turn: Number.isInteger(entry.turn) ? entry.turn : null,
+        turnId: entry.turnId ?? null,
+        workspace: normalizeWorkspace(entry.workspace),
+        profile: typeof entry.profile === 'string' ? entry.profile : null,
+        projectId: typeof entry.projectId === 'string' ? entry.projectId : null,
+        evidenceRef: typeof entry.evidenceRef === 'string' ? entry.evidenceRef : null,
+        ...(Array.isArray(entry.expectedKeys) && { expectedKeys: entry.expectedKeys }),
+        ...(entry.entries && typeof entry.entries === 'object' && { entries: entry.entries }),
         text: truncate(String(entry.text ?? ''), 2000),
         since: isoOr(entry.since, null),
         until: isoOr(entry.until, null),
       }))
-      .slice(-100)
     : []
   const runs = Array.isArray(source.runs)
     ? source.runs
@@ -3978,6 +5604,7 @@ function normalizeCaptureStore(raw) {
   return {
     version: 1,
     pending,
+    completed: Array.isArray(source.completed) ? source.completed : [],
     runs,
     lastSignalAt: isoOr(source.lastSignalAt, null),
     lastSmallReviewAt: isoOr(source.lastSmallReviewAt, null),
@@ -4008,6 +5635,7 @@ function normalizeAuditRun(raw) {
     status,
     verdict,
     enforced: raw.enforced === true,
+    ...(raw.structured === true && { structured: true }),
     confidence: clampNumber(raw.confidence, 0, 1, 0),
     reason: truncate(String(raw.reason ?? ''), 1000),
     targetId: typeof raw.targetId === 'string' ? truncate(raw.targetId, 64) : null,
@@ -4171,11 +5799,18 @@ function normalizeSource(raw) {
     quote: typeof source.quote === 'string' && source.quote.trim() !== ''
       ? truncate(source.quote, MAX_SOURCE_QUOTE)
       : null,
+    ...(typeof source.rationale === 'string' && source.rationale.trim() !== '' && { rationale: truncate(source.rationale, MAX_SOURCE_QUOTE) }),
+    ...(typeof source.profile === 'string' && { profile: truncate(source.profile, 120) }),
+    ...(typeof source.projectId === 'string' && { projectId: truncate(source.projectId, 400) }),
+    ...(typeof source.actor === 'string' && { actor: truncate(source.actor, 120) }),
+    ...(typeof source.role === 'string' && { role: truncate(source.role, 40) }),
     turn: Number.isInteger(source.turn) && source.turn >= 0 ? source.turn : null,
     confidence: source.confidence === null || source.confidence === undefined
       ? null
       : clampNumber(source.confidence, 0, 1, null),
     ...(orchestra && { orchestra }),
+    ...(source.scopeUnassigned === true && { scopeUnassigned: true }),
+    ...(source.kind === 'user' && source.legacyShared === true && { legacyShared: true }),
   }
 }
 
@@ -4188,10 +5823,10 @@ function normalizeItem(raw) {
   if (title === '' && content.trim() === '') return undefined
   const createdAt = isoOr(raw.createdAt, new Date().toISOString())
   return {
-    id: typeof raw.id === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(raw.id) ? raw.id : newId(),
+    id: typeof raw.id === 'string' && (/^[A-Za-z0-9_-]{4,64}$/.test(raw.id) || /^orch_[a-f0-9]{64}$/.test(raw.id)) ? raw.id : newId(),
     type,
     layer,
-    notebook: type === 'note' ? normalizeNotebook(raw.notebook) : null,
+    notebook: type === 'note' ? normalizeNotebook(raw.notebook) : NOTEBOOK_IDS.includes(raw.notebook) ? raw.notebook : null,
     title: title || deriveTitle(content, type),
     content,
     tags: normalizeTags(raw.tags),
@@ -4217,6 +5852,8 @@ function normalizeItem(raw) {
     version: clampInt(raw.version, 1, Number.MAX_SAFE_INTEGER, 1),
     conflicts: Array.isArray(raw.conflicts) ? raw.conflicts.filter((id) => typeof id === 'string').slice(0, 50) : [],
     duplicateOf: typeof raw.duplicateOf === 'string' ? raw.duplicateOf : undefined,
+    ...(raw.record && typeof raw.record === 'object' && !Array.isArray(raw.record) && { record: clone(raw.record) }),
+    ...(raw.migration && typeof raw.migration === 'object' && !Array.isArray(raw.migration) && { migration: clone(raw.migration) }),
   }
 }
 
@@ -4251,7 +5888,7 @@ function normalizeLayer(value) {
 }
 
 function normalizeNotebook(value) {
-  return NOTEBOOK_IDS.includes(value) ? value : 'memory'
+  return STORED_NOTEBOOK_IDS.includes(value) ? value : 'reference'
 }
 
 /** 项目空间标识：只做路径规范化，不去读磁盘；空值表示全局记忆。 */
@@ -4352,6 +5989,7 @@ export const TOOL_NAMES = [
   'memory_search',
   'memory_get',
   'memory_notes',
+  'memory_context',
   'memory_update',
   'memory_forget',
   'memory_stats',

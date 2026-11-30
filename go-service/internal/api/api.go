@@ -46,6 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/snapshot", s.authorized(s.handleSnapshot))
+	mux.HandleFunc("/snapshot/apply", s.authorized(s.handleApplySnapshot))
 	mux.HandleFunc("/orchestra-memory/capabilities", s.authorized(s.handleGovernedCapabilities))
 	mux.HandleFunc("/orchestra-memory/write", s.authorized(s.handleGovernedWrite))
 	mux.HandleFunc("/orchestra-memory/fence-inspect", s.authorized(s.handleGovernedInspect))
@@ -98,12 +99,33 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method", "POST only")
 		return
 	}
-	state, err := s.store.Load()
+	state, revision, err := s.store.LoadSnapshot()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "load_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": state})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": state, "revision": revision, "indexPending": s.store.IndexPending()})
+}
+
+func (s *Server) handleApplySnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method", "POST only")
+		return
+	}
+	var changes store.SnapshotChanges
+	if err := json.NewDecoder(r.Body).Decode(&changes); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	revision, pending, err := s.store.ApplySnapshot(changes)
+	switch err {
+	case nil:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": revision, "indexPending": pending})
+	case store.ErrSnapshotConflict:
+		writeError(w, http.StatusConflict, "REVISION_CONFLICT", err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, "save_failed", err.Error())
+	}
 }
 
 func (s *Server) handleUpsert(w http.ResponseWriter, r *http.Request) {

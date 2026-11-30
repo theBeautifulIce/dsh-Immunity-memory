@@ -207,7 +207,82 @@ function render(title, element) {
 const shell = render('MemorySettingsPage 加载态', React.createElement(settingsReg.Component))
 assert.ok(shell.includes('mp-root'), '应包含根容器样式类名')
 
-const { MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel, MaintenancePanel, InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallPanel, DiffPanel, DiffView } = mod.__internals
+const { MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel, MaintenancePanel, InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallForm, DiffPanel, DiffView } = mod.__internals
+const { LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, ReviewBatchPanel } = mod.__internals
+const legacyHint = { itemDigest: 'example-digest', sourceHint: { workspace: 'D:/suggested', sessionId: 'historic-session',
+  seq: 17, verification: 'verified' }, auditHint: { at: '2026-11-20', itemVersion: 2 } }
+const recoveryHints = renderToString(React.createElement(LegacyReviewHints, { hint: legacyHint, lang: 'en' }))
+for (const text of ['Suggested workspace', 'D:/suggested', 'historic-session', 'Event sequence', 'Matched to the original message',
+  '2026-11-20', 'example-digest']) assert.ok(recoveryHints.includes(text))
+const recordSchema = JSON.parse(readFileSync(join(REPO, 'packages', 'memory-plugin', 'lib', 'record.schema.json'), 'utf8'))
+const recoveryForm = renderToString(React.createElement(RecordForm, { api: () => {}, lang: 'en', schema: recordSchema, kind: 'asset',
+  source: { id: 'legacy-id', title: 'original note', legacyReview: legacyHint } }))
+assert.ok(recoveryForm.includes('value="D:/suggested"'))
+const catalog = render('统一记事本目录', React.createElement(StructuredNotebooks, { api, lang: 'zh', views: NOTEBOOKS, notify: noop, onChanged: noop }))
+assert.equal(NOTEBOOKS.length, 7)
+assert.ok(catalog.includes('踩坑笔记'))
+for (const notebook of NOTEBOOKS) assert.ok(catalog.includes(notebook.name.zh))
+assert.ok(catalog.includes('待审核与整理'))
+for (const obsolete of ['旧记事分类', '未归档', 'unfiled']) assert.ok(!catalog.includes(obsolete))
+for (const [kind, labels] of [['persona', ['Name or role', 'Observations']], ['event', ['Observation', 'Perspective']]]) {
+  const form = render(`RecordForm ${kind}`, React.createElement(RecordForm, {
+    api, lang: 'en', schema: recordSchema, kind,
+  }))
+  for (const label of labels) assert.ok(form.includes(label))
+  assert.ok(!form.includes('TTL (days)'))
+}
+const perspective = render('NotebookDetails 事件与观点', React.createElement(NotebookDetails, {
+  item: { id: 'example', title: 'Retrospective', refs: ['source-note'], source: { kind: 'agent', confidence: 0.8 } },
+  record: { kind: 'event', state: 'active', authority: 'observation', verification: 'verified',
+    payload: { event: 'Weekly review', observation: 'The team postponed the launch.', opinion: 'Dates should remain open.',
+      opinionBy: 'Facilitator' } },
+  lang: 'en', onOpen: noop,
+}))
+for (const label of ['Perspective', 'Perspective by', 'Facilitator', 'Source: Agent', 'Source confidence 80%', 'Evidence verified', 'source-note']) {
+  assert.ok(perspective.includes(label))
+}
+const pendingRevision = { state: 'candidate', kind: 'skill', summary: 'Pending title', revision: 3, authority: 'proposal', payload: { steps: ['Pending step'] } }
+const revisedNote = renderToString(React.createElement(NotebookDetails, {
+  item: { id: 'revised-skill', title: 'Active title', record: { pendingRevision }, source: { kind: 'agent', quote: 'Active quote' },
+    evidence: { evidence: [{ ref: 'active', quote: 'Active quote' }] },
+    pendingEvidence: { evidence: [{ ref: 'pending', quote: 'Pending quote' }] } },
+  record: pendingRevision, lang: 'en', onOpen: noop,
+}))
+assert.ok(revisedNote.includes('Pending quote'))
+assert.ok(!revisedNote.includes('Active quote'))
+const staleSource = renderToString(React.createElement(NotebookDetails, {
+  item: { id: 'rechecked-note', title: 'An older excerpt', source: { kind: 'agent', quote: 'Old text' },
+    evidence: { evidence: [{ ref: 'changed-ref', role: 'user', quote: 'Old text', recheck: 'changed', verification: 'stale' }] } },
+  record: { kind: 'event', state: 'active', authority: 'observation', verification: 'stale', payload: { event: 'Review' } },
+  lang: 'en', onOpen: noop,
+}))
+assert.ok(staleSource.includes('Saved excerpt'))
+assert.ok(staleSource.includes('Original source changed'))
+assert.ok(!staleSource.includes('Source rechecked'))
+window.sessionStorage = { getItem: () => JSON.stringify({
+  attempt: { batchId: 'staged-batch-a', entries: [{ id: 'row-a', expectedRevision: 2 }], titles: { 'row-a': 'Selected candidate' } },
+  results: [], awaiting: true,
+}) }
+try {
+  const restoredBatch = renderToString(React.createElement(ReviewBatchPanel, {
+    active: true, api, lang: 'en', storageIdentity: 'synthetic', selected: [],
+    onSelect: noop, onClear: noop, onCompleted: noop,
+  }))
+  assert.ok(restoredBatch.includes('staged-batch-a'))
+  assert.ok(restoredBatch.includes('Resend same batch'))
+  assert.ok(restoredBatch.includes('Batch result pending confirmation'))
+} finally {
+  delete window.sessionStorage
+}
+const migratedNote = renderToString(React.createElement(NotebookDetails, {
+  item: { id: 'history-note', title: 'Historical event', content: 'Original text',
+    migration: { kind: 'event', origins: [{ id: 'old-id', verification: 'verified' }],
+      payload: { event: 'Previous review', opinion: 'Follow up in a week.' } } },
+  lang: 'en', onOpen: noop,
+}))
+assert.ok(migratedNote.includes('Matched to a historical quote'))
+assert.ok(!migratedNote.includes('Evidence verified'))
+assert.ok(migratedNote.includes('Original text'))
 render('MemorySettingsPage（直接调用）', React.createElement(MemorySettingsPage))
 
 // 侧边栏入口：整页容器必须自己滚动（main 槽位是 overflow:hidden 的列）。
@@ -270,9 +345,31 @@ for (const token of [
 ]) {
   assert.ok(auditPanel.includes(token), `AuditPanel 应包含“${token}”`)
 }
-render('PitfallPanel 踩坑笔记', React.createElement(PitfallPanel, {
-  api, lang: 'zh', notify: noop, onChanged: noop,
+const structuredAudit = renderToString(React.createElement(AuditPanel, {
+  api, lang: 'zh', boot: { ...boot, hook: { ...boot.hook, runs: [{ ...boot.hook.runs[0], structured: true }] } },
+  notify: noop, onChanged: noop, onOpenNotebookReview: noop,
 }))
+assert.ok(structuredAudit.includes('前往记事本审核结构化候选'))
+assert.ok(structuredAudit.includes('最近审计记录'))
+assert.ok(!structuredAudit.includes('批准写入'))
+render('PitfallForm 踩坑笔记', React.createElement(PitfallForm, {
+  api, lang: 'zh', notify: noop, onSaved: noop, onClose: noop,
+}))
+const pitfallDetail = renderToString(React.createElement(NotebookDetails, {
+  item: { id: 'legacy-pitfall', title: '安装一次失败', workspace: 'D:/projects/demo', notebook: 'pitfall', pitfallStructured: true,
+    pitfall: { problem: '包无法加载', cause: '目录配置过期', solution: '修正路径', prevention: '安装前核验配置' } },
+  lang: 'zh', onOpen: noop,
+}))
+for (const text of ['D:/projects/demo', '现象或报错', '包无法加载', '根因', '目录配置过期', '解决办法', '修正路径', '预防措施', '安装前核验配置']) {
+  assert.ok(pitfallDetail.includes(text))
+}
+const rawPitfallDetail = renderToString(React.createElement(NotebookDetails, {
+  item: { id: 'unstructured-pitfall', title: '历史踩坑', content: '原文里的关键细节必须保留', notebook: 'pitfall',
+    pitfallStructured: false, pitfall: { problem: '迁移提要', solution: '推导出的解决办法' } },
+  lang: 'zh', onOpen: noop,
+}))
+assert.ok(rawPitfallDetail.includes('<p class="mp-note-content">原文里的关键细节必须保留</p>'))
+assert.ok(!rawPitfallDetail.includes('迁移提要'))
 const diffView = render('DiffView 红绿差异', React.createElement(DiffView, {
   lang: 'zh',
   change: {

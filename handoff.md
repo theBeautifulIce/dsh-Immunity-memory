@@ -2,7 +2,13 @@
 
 > 面向下一个接手这个仓库的人（含 AI 助手）的注意事项。
 > 本文件与 `codebasemap.md` 放在仓库根目录，随仓库一起走。
-> 最后更新：2026-11-10 15:52
+> 最后更新于 2026-11-30。
+
+## 当前交接
+
+本地候选版为 **0.5.0-rc.6**。增强路由会列出有歧义的项目，按编号选择后读取进展。记忆排序会复用已分词的字段。代码、安装包和隔离测试结果见 [RC6 验证记录](docs/reference/memory-0.5.0-rc.6-review.md)。
+
+目前默认模式为 `legacy`。原方案剩余两项是受限场景下的真实模型行为与延迟，以及固定 Orchestra 版本对写入冲突的分类。[RC5 的 35 项验收](docs/reference/memory-0.5.0-rc.5-review.md)
 
 ## 这是什么
 
@@ -14,7 +20,7 @@ DSH 的记忆插件本体，三层结构：
 
 上游仓库：`https://github.com/theBeautifulIce/dsh-Immunity-memory.git`（origin，分支 main）
 
-## 当前状态：已发布 v0.4.29，已重启上线并验收通过
+## 2026-11-10 的 v0.4.29 发布记录
 
 HEAD = `dff79ea`（docs: point codebasemap at acb171d），功能提交是 `613ee13`（feat(memory): load notebook details on demand），tag `v0.4.29`。20 个文件、+984/-57，含新测试 `tests/index-mode.test.mjs`、`tests/notes-index.test.mjs`，以及重新构建的 Go 服务二进制（`packages/memory-plugin/bin/win32-x64/memory-service.exe`，sha256 前缀 6df9efeb817cb05e）。
 

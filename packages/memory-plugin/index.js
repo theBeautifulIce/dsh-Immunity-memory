@@ -22,7 +22,8 @@ import { API_PATH, LEGACY_API_PATH, mountApi, setTrustedHosts } from './lib/api.
 import { registerTools } from './lib/tools.js'
 import { createAuditHook } from './lib/audit.js'
 import { createFileLogger } from './lib/log-file.js'
-import { detectAssistantSignals, detectUserSignals, messageText } from './lib/capture.js'
+import { messageText } from './lib/capture.js'
+import { hostScope } from './lib/read-scope.js'
 
 export const name = 'dsh-memory-plugin'
 export const inject = ['tools', 'systemPrompt']
@@ -108,6 +109,7 @@ export async function apply(ctx, config) {
     native,
     initialSettings,
     getSettings: () => initialSettings,
+    openHostSession: (id, signal) => ctx.get('sessionPersistence')?.open?.(id, 'read', { signal }),
     log,
   })
   ref.engine = engine
@@ -177,71 +179,135 @@ export async function apply(ctx, config) {
 
   log('info', `记忆库已就绪（${storageKind}）：${store.path}`)
 
+  function captureAdmissionFor(assembly, scope) {
+    if (!scope.writeAuthorized) return 'none'
+    try {
+      // The executor may wrap admitted capabilities. It owns their names
+      // and descriptions in the model's actual tool declarations.
+      const tools = assembly?.toolSet?.view?.(assembly.scope)
+      if (tools?.has?.('memory_capture') === true) return 'capture'
+      if (tools?.has?.('memory_write') === true) return 'write'
+    } catch {
+      // This assembly has no confirmed write capability.
+    }
+    return 'none'
+  }
+
   // 提示词注入：让模型知道有长期记忆可用，并给出最相关的一小段摘要。
-  ctx.effect(() => ctx.systemPrompt.section({
-    name: 'memory-plugin',
-    order: 500,
-    interpolate: false,
-    text: () => {
+  const prompt = (assembly) => {
       try {
-        const digest = engine.promptDigest()
-        const capture = engine.capturePrompt()
+        const scope = hostScope(assembly, engine.getSettings(), { prompt: true })
+        const now = Date.now()
+        const captureAdmission = captureAdmissionFor(assembly, scope)
+        const digest = engine.promptDigest(now, scope.workspace, { scope, captureAdmission })
+        const capture = captureAdmission === 'none' ? ''
+          : engine.capturePrompt(now, scope, { includePending: captureAdmission === 'capture' })
         return [digest, capture].filter((part) => part !== '').join('\n\n')
       } catch (error) {
         log('warn', `生成记忆摘要失败：${message(error)}`)
         return ''
       }
-    },
-  }), 'memory-plugin:prompt')
+  }
+  ctx.effect(() => ctx.systemPrompt.section({
+      name: 'memory-plugin', order: 500, interpolate: false,
+      text: prompt,
+    }), 'memory-plugin:prompt')
+
+  function eventScope(session, event) {
+    let turnId
+    let agent
+    try {
+      turnId = ctx.get('sessionProjections')?.stateOf(session, 'turnBoundary')?.openTurnStartSeq
+      agent = ctx.get('agents')?.get?.(session?.id)
+    } catch {
+      // Older hosts may lack turn boundaries; project reads are still possible.
+    }
+    return hostScope({ agent, session, turnId: turnId ?? event?.turnId ?? (event?.type === 'turn/start' ? event.seq : undefined) }, engine.getSettings())
+  }
+
+  const fromUser = (message) => message?.source?.kind === undefined || message.source.kind === 'user'
+  ctx.effect(() => ctx.on('agent/inbox/claimed', ({ agent, message: input }) => {
+    if (!fromUser(input)) return
+    const scope = hostScope({ agent }, engine.getSettings())
+    engine.noteTurnContext({ scope, sessionId: scope.sessionId, kind: 'user', text: messageText(input) })
+  }), 'memory-plugin:claimed-context')
+
+  ctx.effect(() => ctx.on('tools/result', (exec, result) => {
+    if (typeof result?.isError !== 'boolean' || exec?.parent != null) return
+    const scope = hostScope(exec, engine.getSettings())
+    engine.observeToolOutcome(scope, exec?.name, !result.isError, exec?.callId)
+  }), 'memory-plugin:tool-outcomes')
 
   // 当轮上下文：只给注入排序用（不落库、不进导出）。
   // 用户消息说「现在要什么」，工具报错说「现在撞上了什么坑」——后者让"昨天踩过的坑"
   // 在报错当轮就被拉回提示词前排，而不是靠模型自己想起来去搜。
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     const kind = event?.type
+    if (kind === 'system/message') {
+      engine.confirmPromptDelivery(eventScope(session, event), messageText(event))
+      return
+    }
+    if (kind === 'turn/end') {
+      engine.finishTurnContext(eventScope(session, event))
+      return
+    }
     if (kind !== 'user/message' && kind !== 'tool/result') return
     const origin = session?.header?.origin ?? session?.origin ?? session?.header?.kind
     if (origin === 'subagent' || origin === 'subagent-run') return
-    const sessionId = typeof session?.id === 'string' ? session.id : null
+    const scope = eventScope(session, event)
+    const sessionId = scope.sessionId
     try {
       if (kind === 'user/message') {
-        const sourceKind = event?.data?.source?.kind
-        // 真人来源：浏览器/CLI 会话没有 source，插件通道是 plugin:*（QQ 就是 plugin:dsh-onebot）。
-        if (sourceKind !== undefined && sourceKind !== 'user' && !String(sourceKind).startsWith('plugin:')) return
-        engine.noteTurnContext({ sessionId, kind: 'user', text: messageText(event) })
+        if (!fromUser(event.data) || event.surfaceOp?.op === 'replace') return
+        engine.noteTurnContext({ scope, sessionId, kind: 'user', text: messageText(event) })
         return
       }
       // 只拿失败的调用结果：成功的输出大多是文件内容、日志，词面噪声太大。
       if (event?.data?.message?.isError !== true) return
-      engine.noteTurnContext({ sessionId, kind: 'tool', text: messageText(event) })
+      engine.noteTurnContext({ scope, sessionId, kind: 'tool', text: messageText(event) })
     } catch (error) {
       log('warn', `记录当轮上下文失败：${message(error)}`)
     }
   }), 'memory-plugin:turn-context')
 
-  // 即时信号：只入队提醒，不直接写记忆。session/event 是 post-commit，
-  // 用户消息和助手消息都能拿到；子智能体会话不参与，避免审计子会话自我触发。
-  ctx.effect(() => ctx.on('session/event', (session, event) => {
-    const cfg = engine.getSettings().autoCapture
-    if (cfg?.enabled !== true || cfg?.immediate !== true) return
-    const origin = session?.header?.origin ?? session?.origin ?? session?.header?.kind
-    if (origin === 'subagent' || origin === 'subagent-run') return
-    const sessionId = typeof session?.id === 'string' ? session.id : null
-    const kind = event?.type
-    // 宿主通知、定时任务、注入上下文也会走 user/message；只处理真正的用户输入，
-    // 否则系统消息里的“记住/错了”会误触发捕获。
-    const sourceKind = event?.data?.source?.kind
-    if (kind === 'user/message' && sourceKind !== undefined && sourceKind !== 'user') return
-    const signalList = kind === 'user/message'
-      ? detectUserSignals(messageText(event))
-      : kind === 'assistant/message' ? detectAssistantSignals(messageText(event)) : []
-    for (const signal of signalList) {
-      void engine.noteCaptureSignal({
-        ...signal,
-        text: messageText(event),
-        sessionId,
-      }).catch((error) => log('warn', `记录记忆信号失败：${message(error)}`))
+  async function observeSession(session, context, liveEvent) {
+    const read = typeof session?.snapshotEvents === 'function'
+      ? (from, to) => session.snapshotEvents(from, to) : undefined
+    const source = {
+      liveEvent, read,
+      ownFrom: session?.inheritedEventCount,
+      end: liveEvent?.seq != null ? liveEvent.seq + 1 : session?.seq,
     }
+    // Each transaction consumes at most one bounded page. Resume larger gaps
+    // on the next host callback and leave an unreadable or full queue in place.
+    for (let page = 0; page < 4; page += 1) {
+      const result = await engine.observeCaptureEvents(context, source)
+      if (!result.consumed || !result.remaining || result.reason) break
+    }
+  }
+
+  ctx.effect(() => ctx.on('agent/session-start', ({ agent }) => {
+    void observeSession(agent?.session, hostScope({ agent }, engine.getSettings()))
+      .catch((error) => log('warn', `回补记忆信号失败：${message(error)}`))
+  }), 'memory-plugin:capture-session-start')
+
+  // Wait for a bounded catch-up at step admission as well. Prompt assembly
+  // itself stays read-only, including on hosts that assemble before admission.
+  ctx.effect(() => ctx.on('agent/pre-step', async ({ agent }, next) => {
+    try {
+      await observeSession(agent?.session, hostScope({ agent }, engine.getSettings()))
+    } catch (error) {
+      log('warn', `回补记忆信号失败：${message(error)}`)
+    }
+    return next()
+  }), 'memory-plugin:capture-catch-up')
+
+  // Receipt of a live surface event also catches up any missed earlier rows.
+  ctx.effect(() => ctx.on('session/event', (session, event) => {
+    if (!['user/message', 'assistant/message', 'turn/start', 'turn/end'].includes(event?.type)) return
+    if (Number.isSafeInteger(session?.firstLiveSeq) && event.seq < session.firstLiveSeq) return
+    void observeSession(session, eventScope(session, event), event)
+      .catch((error) => log('warn', `记录记忆信号失败：${message(error)}`))
   }), 'memory-plugin:capture-events')
 
   // 小/大定时：每 5 分钟检查一次是否该入队小时/每日回顾。
@@ -316,7 +382,8 @@ export async function apply(ctx, config) {
 const API_HOLDER_KEY = '__dshMemoryPluginApi'
 
 function attachApi(ctx, engine, store, debug) {
-  const attach = (via) => {
+  const profileDirectory = ctx.get('profileContext')?.dir
+  const attach = (via, connectionCtx) => {
     debug(`attach(${via}): start`)
     const webServer = ctx.get('webServer')
     if (webServer === undefined || webServer === null) {
@@ -344,6 +411,12 @@ function attachApi(ctx, engine, store, debug) {
       }
     }
     holder.engine = engine
+    if (connectionCtx !== undefined) {
+      holder.authorize = (request) => {
+        const connection = connectionCtx.get('connection')
+        return typeof connection?.requestRejection === 'function' ? connection.requestRejection(request) : 401
+      }
+    }
 
     // 只有"路径相同且路由还活着"才算可复用。holder.dispose 非空并不能证明路由还在：
     // 激活失败的 fiber 被释放时路由会消失，但 holder 上的闭包对象还留着。
@@ -367,7 +440,9 @@ function attachApi(ctx, engine, store, debug) {
     const apiLog = (level, text) => debug(`api ${level}: ${text}`)
     try {
       const routeEffect = ctx.effect(() => {
-        const routeDispose = mountApi(webServer, () => holder.engine, apiLog, { store })
+        const routeDispose = mountApi(webServer, () => holder.engine, apiLog, {
+          store, profileDirectory, authorize: (request) => typeof holder.authorize === 'function' ? holder.authorize(request) : 401,
+        })
         holder.alive = true
         debug(`attach: 路由已激活 ${API_PATH}`)
         return () => {
@@ -405,7 +480,10 @@ function attachApi(ctx, engine, store, debug) {
     // 旧前缀：只为了让早期文档里的地址继续可用，被占用就静默跳过。
     try {
       disposers.push(ctx.effect(
-        () => mountApi(webServer, () => holder.engine, apiLog, { store, path: LEGACY_API_PATH }),
+        () => mountApi(webServer, () => holder.engine, apiLog, {
+          store, profileDirectory, path: LEGACY_API_PATH,
+          authorize: (request) => typeof holder.authorize === 'function' ? holder.authorize(request) : 401,
+        }),
         'memory-plugin:api-legacy',
       ))
       debug(`attach: 注册成功（兼容前缀） ${LEGACY_API_PATH}`)
@@ -416,6 +494,7 @@ function attachApi(ctx, engine, store, debug) {
 
   if (typeof ctx.inject === 'function') {
     try {
+      ctx.inject(['webServer', 'connection'], (connectionCtx) => attach('authenticated', connectionCtx))
       ctx.inject(['webServer'], () => attach('inject'))
     } catch (error) {
       debug(`attach: ctx.inject 失败：${message(error)}`)

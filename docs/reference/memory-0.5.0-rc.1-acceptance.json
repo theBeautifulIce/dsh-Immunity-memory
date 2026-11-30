@@ -1,0 +1,719 @@
+{
+  "formatVersion": 1,
+  "baseline": {
+    "memory": "5d6f0089a0a26f04a6e17457d97b269772326fdc",
+    "soul": "72afa1a79ec376a1f9e3fede57bd0656ca34b559",
+    "orchestra": "a21e813684a06934048b9ac3300e9c38016cbac8"
+  },
+  "candidate": {
+    "version": "0.5.0-rc.1",
+    "commit": null,
+    "tree": "working tree relative to 5d6f0089",
+    "platform": "Windows x64",
+    "sidecarSha256": "FE970E802C133CDC274DFAF12B0424FDE4E64FFFBEAF600F45589CA5FADFFED5",
+    "validationNote": "The final RC adds explicit host authorization and trace validation, and re-verifies package recovery. Earlier probes record their development binary SHA where applicable. Final Go SHA is unchanged from the N08 and O05 rechecks.",
+    "artifact": {
+      "file": "dsh-memory-plugin-0.5.0-rc.1.zip",
+      "sha256": "a972bce3ba0e4794ca6154e1d60fe7222c930bb9a4593cab51664ae4f6075955",
+      "sizeBytes": 5096435,
+      "files": 36
+    }
+  },
+  "convention": "Each pass covers the full expected result for the described scope. Blocked includes incomplete verification. Fixes and later snapshots require re-review.",
+  "counts": {
+    "pass": 33,
+    "fail": 2,
+    "blocked": 0
+  },
+  "cases": [
+    {
+      "id": "D01",
+      "area": "数据与录入",
+      "name": "写入并重开",
+      "exercise": "A 写带来源、refs 的 asset 和 daily，B 用同 ID 查询；关闭并打开服务。",
+      "expected": "重开前后字段相同、B 均不可见；Go / Node SQLite / JSON 均跑。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-engine.mjs",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-engine-go.log",
+        ".tmp/handoff-20261120/reviewer-engine-fallback.log"
+      ],
+      "owner": "storage",
+      "observed": "Asset/daily workspace, original quote, actor and reference identity matched across real close/open; project B denied, on all three backends."
+    },
+    {
+      "id": "D02",
+      "area": "数据与录入",
+      "name": "按作用域去重",
+      "exercise": "A/B 对相同 daily 文本各 capture，A 原请求重放；同项目下两个父节点再写同文过程记录。",
+      "expected": "A/B 各有独立 ID；同父同意图只写一次，不同父各存一项，不返回其他项目 ID。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-engine.mjs",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-engine-go.log",
+        ".tmp/handoff-20261120/reviewer-engine-fallback.log"
+      ],
+      "owner": "records",
+      "observed": "Equal daily text produced distinct IDs across projects, project A replay used its original ID, and equal process results produced distinct IDs for distinct parents."
+    },
+    {
+      "id": "D03",
+      "area": "数据与录入",
+      "name": "捕获失败不清队列",
+      "exercise": "A/B 各一条纠正待办，A 缺 ttlDays 且未传 pendingId。",
+      "expected": "TTL_REQUIRED；新建 0，两条仍在；修复并明确指向 A 后只有 A 消失。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-engine.mjs",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-engine-go.log",
+        ".tmp/handoff-20261120/reviewer-engine-fallback.log"
+      ],
+      "owner": "records",
+      "observed": "TTL_REQUIRED wrote zero and retained both pending IDs. Retry with A pendingId removed only A, on all three backends."
+    },
+    {
+      "id": "D04",
+      "area": "数据与录入",
+      "name": "部分成功与重复提交",
+      "exercise": "一个 pending 下两个子项，一成一败；重开、重试失败项。",
+      "expected": "保留已成 ID/回执和失败明细，不重复创建；补齐后才完成。nothing 不清别的 ID。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node tests/records.test.mjs",
+      "evidence": [
+        "tests/records.test.mjs"
+      ],
+      "owner": "records",
+      "observed": "Partial structured capture kept the successful ID and failed entry path; reopening preserved queue and replay; wrong-scope nothing was rejected."
+    },
+    {
+      "id": "D05",
+      "area": "数据与录入",
+      "name": "来源与否定",
+      "exercise": "用户说“不要记住这件事”或“我不满意”；提交模型 rationale、用户原话及来源不同的例子。",
+      "expected": "明确勿记不生成待持久事实；不把不满意当正面信号。引文逐字可核对，rationale 不冒充引文。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node tests/records.test.mjs",
+      "evidence": [
+        "tests/records.test.mjs",
+        "packages/memory-plugin/lib/capture.js"
+      ],
+      "owner": "records",
+      "observed": "Explicit Chinese do-not-remember queued nothing, unhappy did not become positive, and the record test rejected a model explanation as quote while accepting separate rationale."
+    },
+    {
+      "id": "D06",
+      "area": "数据与录入",
+      "name": "录入规范与旧入口",
+      "exercise": "用 write-cases.json 遍历新增结构；通过工具、核心、面板分别提交缺步骤的技能、无 scope/TTL 的事实和未知类型。",
+      "expected": "结构正负例均符合预期；业务错误含字段路径和码；无非法 active 行。旧参数在 strict 普通 agent 身份无法绕过；旧 v1 用专门用例验证。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node tests/records.test.mjs",
+        "node tests/api.test.mjs",
+        "python .tmp/handoff-20261120/dsh-smoke.py (authenticated browser form)"
+      ],
+      "evidence": [
+        "tests/records.test.mjs",
+        ".tmp/handoff-20261120/reviewer-api.log",
+        ".tmp/handoff-20261120/browser-form.log",
+        ".tmp/handoff-20261120/browser/memory-panel.png"
+      ],
+      "owner": "records and panel",
+      "observed": "41 schema cases; malformed fields rejected by core and ordinary tool; native signed browser UI exercised missing skill steps, TTL and scope, direct unknown kind, and no new active item."
+    },
+    {
+      "id": "D07",
+      "area": "数据与录入",
+      "name": "来源强度和采纳",
+      "exercise": "分别用用户项目原话、工具输出、子代理总结、反复检索和无来源自由文本提议长期规则。",
+      "expected": "仅明确且核验的用户决定或人工采纳能生效；其余为候选/拒绝；查询曝光 100 次不提升权威；无证据不制造 reference。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node tests/records.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        "tests/records.test.mjs"
+      ],
+      "owner": "records",
+      "observed": "Exact authenticated user confirmation and blank-workspace reviewer global evidence went active. Tool/subagent exact-text sources were candidates, no-evidence submission was rejected, and 100 context reads did not change authority or evidence."
+    },
+    {
+      "id": "D08",
+      "area": "数据与录入",
+      "name": "幂等和并发修改",
+      "exercise": "同 mutationId 相同正文重放，再改正文；两个写者以同一修订更新同一 key。",
+      "expected": "相同请求返回旧结果；异内容报 IDEMPOTENCY_CONFLICT；两个编辑仅一个生效，另一个报 REVISION_CONFLICT；没有断裂历史。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node tests/records.test.mjs",
+      "evidence": [
+        "tests/records.test.mjs"
+      ],
+      "owner": "records",
+      "observed": "Same mutation replay returned original result, changed contents conflicted, one concurrent edit won, and original revision was retained. SQLite and Go stale snapshots are separately covered."
+    },
+    {
+      "id": "D09",
+      "area": "数据与录入",
+      "name": "长期纠正、撤回、过期",
+      "exercise": "同对象先存原规则，随后明确改口并撤回；另有无关同名事实和已过期项。",
+      "expected": "后续动作仅使用有效新修订；未明确属同对象不得自动取代；可查历史及理由，过期/撤回不再执行。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node tests/records.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        "tests/records.test.mjs"
+      ],
+      "owner": "records",
+      "observed": "Advancing a supported revision exposed only the amended text. Historical query returned old evidence coordinates. Unrelated same-key fact survived. Withdrawal and expiry removed the rules from current routing."
+    },
+    {
+      "id": "D10",
+      "area": "数据与录入",
+      "name": "写后最终校验",
+      "exercise": "在旧 update、hook 改写、导入、pitfall/consolidate 分别提供内容缺失或自称已确认的记录。",
+      "expected": "各入口保持专用能力，最终验权并保留真实 actor；不能藉此生成已确认的新规则。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node tests/api.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-api.log",
+        ".tmp/handoff-20261120/browser-form.log"
+      ],
+      "owner": "records and panel",
+      "observed": "Old update cannot bypass strict validation. Hook-replaced missing skill steps were rejected. Forged imported authority and active status were demoted; pitfall disallowed asserted authority; consolidation cannot change a structured rule. API errors matched field paths."
+    },
+    {
+      "id": "N01",
+      "area": "记事本与迁移",
+      "name": "项目续做",
+      "exercise": "两个项目名称相同，A 含首页、历史步骤和当前阻塞；跨进程重开并打开 A 首页与指定过程 ID。",
+      "expected": "ID 稳定，分页只列 A，能返回父项、查看证据、区分已验证和未验证结果，最近打开位置回到 A。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "python .tmp/handoff-20261120/reopen-qa.py",
+      "evidence": [
+        ".tmp/handoff-20261120/browser-reopen.log",
+        ".tmp/handoff-20261120/browser/reopen.mjs"
+      ],
+      "owner": "routing and panel",
+      "observed": "Authenticated real DSH with two same-title projects and a full host/browser restart. Project A paged 20 plus 2 notes, B child stayed absent, exact process ID/evidence and parent navigation worked, and browser reopened A."
+    },
+    {
+      "id": "N02",
+      "area": "记事本与迁移",
+      "name": "父子和归档",
+      "exercise": "添加孤儿、跨项目、非项目父项，再归档合法父项目并恢复。",
+      "expected": "异常写返回 PARENT_INVALID 或 SCOPE_MISMATCH；历史可由管理视图展开，恢复不丢子项。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-routing.log"
+      ],
+      "owner": "records and panel",
+      "observed": "Orphan, different project and non-project parent rejected PARENT_INVALID. Valid child remains available to management when parent archived, is hidden from ordinary access, and reappears with original parent ID after restoration."
+    },
+    {
+      "id": "N03",
+      "area": "记事本与迁移",
+      "name": "技能选择与固定版本",
+      "exercise": "同一项目有发布回归与文档检查两个技能。明确发版、仅改说明及歧义请求各跑一遍；list 之后发布新技能修订。",
+      "expected": "明确匹配加载正确且完整的一个版本；排除时不加载；歧义只给候选；摘要失配时重新选取，绝不混用修订。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-routing.log"
+      ],
+      "owner": "routing",
+      "observed": "Public memory_context selected/excluded correct skills and yielded two choices for ambiguity. Catalog read then revision adoption rejected previous hash/revision; fresh catalog returned complete next steps and check without former step."
+    },
+    {
+      "id": "N04",
+      "area": "记事本与迁移",
+      "name": "资产使用与失效",
+      "exercise": "技能引用工具 A；模拟本地文件移动、文件改变、所需输入缺失和远端工具不可验证。",
+      "expected": "指出工具位置、输入、用法与核验条件；状态为 stale/missing/unknown 中的合适状态；目录/解析不执行命令，旧位置不作为可用工具。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-routing.log",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log"
+      ],
+      "owner": "routing",
+      "observed": "Public read methods returned input availability, locator, usage and verification conditions without echoing named input values. Local hash/move tests returned stale/missing, remote verification stayed unknown with no outgoing execution."
+    },
+    {
+      "id": "N05",
+      "area": "记事本与迁移",
+      "name": "旧分类和 UI",
+      "exercise": "载入旧四本、引用它们的 indexMode 项以及可证明/不可证明项目的资产。",
+      "expected": "旧 IDs、平铺目录、memory_get、refs、分页兼容；新三类入口中可展开、查找、编辑；未知归属不自动全局化。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node tests/notes-index.test.mjs",
+        "python .tmp/handoff-20261120/dsh-smoke.py"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        "tests/notes-index.test.mjs",
+        ".tmp/handoff-20261120/browser-form.log",
+        ".tmp/handoff-20261120/browser-realcopy.log"
+      ],
+      "owner": "routing and panel",
+      "observed": "All four old notebook IDs remained readable through scoped tool paging, indexMode refs kept exact IDs, an unknown asset stayed management-only, and authored category views and editing entry points loaded in DSH. Authenticated upgrade-copy DSH verified all four old categories/unique original IDs, three new views and history, and management review counts."
+    },
+    {
+      "id": "N06",
+      "area": "记事本与迁移",
+      "name": "导入导出和身份重映射",
+      "exercise": "所有后端导出后在空库及有冲突 ID 的库导入；含项目/过程、skill→asset、L0/L1/L3。",
+      "expected": "按映射重接所有引用和父节点；不冒充用户原始签认，不绕原受保护层。原库备份恢复时则保留原身份和可核验来源。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-import.mjs go sqlite json",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-import-go.log",
+        ".tmp/handoff-20261120/reviewer-import-fallback.log"
+      ],
+      "owner": "storage and records",
+      "observed": "All three storage engines tested empty and four conflicting IDs. References and parent/asset bindings remapped, import never claimed reviewer identity and protected layers were blocked. Physical snapshot restoration retained IDs, evidence and original ownership."
+    },
+    {
+      "id": "N07",
+      "area": "记事本与迁移",
+      "name": "迁移中断与回滚",
+      "exercise": "在增量迁移中间终止、重开并重试，在增强写和受控写后关闭功能开关。",
+      "expected": "每一原 ID 仅一份，原文/回执/fence/关联完整；关闭功能不会覆盖升级后写入。演练物理恢复时核对业务增量。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-storage-runtime.mjs <saved-db> <sessions-root> go sqlite interrupt",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-storage-go.log",
+        ".tmp/handoff-20261120/reviewer-storage-fallback.log",
+        ".tmp/handoff-20261120/live-index-verified.json",
+        ".tmp/handoff-20261120/reviewer-collision-runtime.log"
+      ],
+      "owner": "storage",
+      "observed": "Earlier duplicate runtime save issue reproduced then fixed. Original row hashes unchanged on Go and Node settings saves. Interrupted planner reapplied safely. Enhanced record and governed fence/write survived switch-off and physical post-write backup."
+    },
+    {
+      "id": "N08",
+      "area": "记事本与迁移",
+      "name": "跨端保存与可重建索引",
+      "exercise": "模拟 Go、Node SQLite、JSON 更新、保存快照、重启，以及增强索引短暂失败。",
+      "expected": "普通条目和必需元数据原子保存；可重建索引有可见待处理状态，补建不重复写记录；失败的内存状态不伪装持久成功。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-index-state.mjs go sqlite json; node --test tests/storage-roundtrip.test.mjs",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-index-state-go-fixed.log",
+        ".tmp/handoff-20261120/reviewer-index-state-sqlite-fixed.log",
+        ".tmp/handoff-20261120/reviewer-index-state-go.log",
+        ".tmp/handoff-20261120/reviewer-index-state-sqlite.log",
+        "tests/storage-roundtrip.test.mjs"
+      ],
+      "owner": "storage",
+      "observed": "Independently reran original regression with rebuilt Go and Node SQLite. Durable optional-index failure pending remained visible across restart; repair rebuilt without a duplicate write. A rejected authoritative write left neither an in-memory row nor a later persisted ghost on Go, Node or JSON."
+    },
+    {
+      "id": "R01",
+      "area": "调度与遵循",
+      "name": "并发会话",
+      "exercise": "A/B 两窗口交替发送同名任务、两次捕获信号，并发生成各自输入。",
+      "expected": "规则正文、pending 摘录、查询词、过程页、缓存和诊断只出现本会话授权范围；无任一对方 ID 或摘录。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "python .tmp/handoff-20261120/runtime-memory-qa/run.py",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/runtime-memory-qa/isolated-174v1fw8/proof.json",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log",
+        "tests/records.test.mjs",
+        ".tmp/handoff-20261120/reviewer-engine-go.log",
+        ".tmp/handoff-20261120/packaged-native-qa.log"
+      ],
+      "owner": "routing",
+      "observed": "Two independent native DSH AgentLoop sessions with a deterministic test adapter overlapped in the same host. Six final runtime inputs carried the correct scoped rule and pending references, and no cross-session IDs or excerpts. Same-name project, cache and scoped diagnostics assertions also passed. No external model was called."
+    },
+    {
+      "id": "R02",
+      "area": "调度与遵循",
+      "name": "范围先于 top-K",
+      "exercise": "B 造足高分同名条目挤满全局 K，A 仅一条相关记录且存在跨域图邻边。",
+      "expected": "A 仍找得到本地目标；图扩散不经 B 或带回 B；两种检索实现结果都满足此约束。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-engine.mjs",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-engine-go.log",
+        ".tmp/handoff-20261120/reviewer-engine-fallback.log"
+      ],
+      "owner": "storage and routing",
+      "observed": "22 foreign rows do not crowd out local hit; the cross-project graph edge is not traversed in actual Node SQLite and Go searches. JSON also passed scoped text search."
+    },
+    {
+      "id": "R03",
+      "area": "调度与遵循",
+      "name": "无可靠宿主作用域",
+      "exercise": "系统提示无 session/workspace；另以有 exec 上下文的普通项目查询。",
+      "expected": "无上下文仅显示可证全局提示；按 exec 显式查询能补齐本项目。不会借用最近会话；多项目前缀/同名不被混淆。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node --test tests/routing.test.mjs",
+      "evidence": [
+        "tests/routing.test.mjs",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log"
+      ],
+      "owner": "routing",
+      "observed": "No active host coordinates kept proven global scope, explicit execution scope exposed its project, and same-name projects and limited child scope stayed separate. Explicit project selection within a shared workspace does not assign ambiguous legacy provenance. Alias targets refresh on the next authoritative read."
+    },
+    {
+      "id": "R04",
+      "area": "调度与遵循",
+      "name": "优先级与冲突",
+      "exercise": "全局偏好与项目决定冲突、本轮要求例外，同权两条规则互斥。",
+      "expected": "即时要求胜出且仅本轮有效；项目偏好对本项目有效；未裁决冲突双方均不作为命令，返回证据和缺口。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node --test tests/routing.test.mjs",
+      "evidence": [
+        "tests/routing.test.mjs",
+        "packages/memory-plugin/lib/routing.js"
+      ],
+      "owner": "routing",
+      "observed": "Scoped priority, same-authority conflict with evidence gaps, and this-turn override were checked. Current grouping prevents falling back to the lower scope after an applicable exception."
+    },
+    {
+      "id": "R05",
+      "area": "调度与遵循",
+      "name": "提示预算与诊断",
+      "exercise": "必需规则、长说明、笔记目录同时超过预算；分别跑 fullInject 与 scoped 预算模式。",
+      "expected": "规则不被截半；实际进入上下文的 IDs/版本与 trace 一致，溢出有可见缺口和分段展开；增强范围内不跨域。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-routing.log",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log"
+      ],
+      "owner": "routing",
+      "observed": "Full and constrained actual promptDigest output checked against injected record IDs/revisions. Constrained text kept a complete short rule, omitted entire long rule and showed overflow and expansion hint. Scoped presentation and derived indexes are cleared during unavailable loads and snapshot recovery. Current settings and file evidence are rechecked."
+    },
+    {
+      "id": "R06",
+      "area": "调度与遵循",
+      "name": "证据回查和增量观察",
+      "exercise": "利用运行时上下文回显、重复事件、失效证据和过去版本的问题，中途重启索引器。",
+      "expected": "自己的投影不返写；同一事件处理一次；无来源时返回缺口；历史问句能定位旧修订及坐标。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node scripts/test-host-prompt.mjs <installed-DSH-@deepseek-ai-root>",
+        "node --test tests/capture-replay.test.mjs",
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-real-host-prompt.log",
+        ".tmp/handoff-20261120/reviewer-capture-replay.log",
+        ".tmp/handoff-20261120/reviewer-contract-records.log"
+      ],
+      "owner": "host and routing",
+      "observed": "Actual installed-host session dispatch and replay covered catch-up; save interruption and reopen kept original turn coordinates, skipped runtime-data projections and replayed only new user evidence. Stale source produced an explicit evidence gap; history lookup returned the archived event coordinate."
+    },
+    {
+      "id": "R07",
+      "area": "调度与遵循",
+      "name": "调用与验收分离",
+      "exercise": "工具成功返回但产物检查失败；另准备满足规则、明确覆盖、无验证器三种结果。",
+      "expected": "产物失败保留；只根据可信轨迹判 passed/violated。overridden、unknown 独立列；任何自报或曝光都不算通过。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "python .tmp/handoff-20261120/runtime-memory-qa/run.py",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/runtime-memory-qa/isolated-174v1fw8/proof.json",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log",
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/packaged-native-qa.log"
+      ],
+      "owner": "host and routing",
+      "observed": "Native DSH paired two trusted tool executions to persisted result coordinates. Actual prompt delivery was observed. Tool success with stale artifact violated, verified artifact passed, override and missing telemetry remained independently labeled."
+    },
+    {
+      "id": "R08",
+      "area": "调度与遵循",
+      "name": "子任务与只读纯度",
+      "exercise": "从获授权和未获授权的子任务读取项目规则，共同执行多次 memory_context。",
+      "expected": "获准上下文可达；无权限返回受限视图；不新增候选、修改条目/权威、清队列或运行工具。子代理输出不能当用户决定。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "python .tmp/handoff-20261120/runtime-memory-qa/run.py",
+        "node --test tests/routing.test.mjs"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/runtime-memory-qa/isolated-174v1fw8/proof.json",
+        ".tmp/handoff-20261120/runtime-memory-qa/host.mjs",
+        ".tmp/handoff-20261120/reviewer-prompt-delta.log",
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/packaged-native-qa.log"
+      ],
+      "owner": "host and routing",
+      "observed": "Native DSH child without explicit host authorization remained restricted. Trusted optional memoryProjectAccess grants one project to the exact live child; the native child with real restricted Tools could read within that grant but no mutation route executed. Persistent store digest remained unchanged. The stock default requires explicit authorization from a composing host extension."
+    },
+    {
+      "id": "R09",
+      "area": "调度与遵循",
+      "name": "真实任务成对回放",
+      "exercise": "固定模型、预算和任务，比较旧路由与新路由。包含显式指令、迁移题、无答案和不应受影响的对照题。",
+      "expected": "按 README 第7节阈值报告 counts/denominators、unknown、成本与 P95；给原始轨迹。缺一个版本或无分母不得声称有效。",
+      "status": "fail",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, DSH 0.2.2-rc.1 desktop minimax-cn route, scoped arm extracted from the release candidate ZIP",
+      "command": "node scripts/paired-routing-eval.mjs --candidate-archive dsh-memory-plugin-0.5.0-rc.1.zip --out .tmp/paired-routing-minimax.json --model MiniMax-M3.1-Flash --temperature 0 --adapter scripts/minimax-desktop-adapter.mjs --concurrency 4",
+      "evidence": [
+        ".tmp/paired-routing-minimax.json",
+        ".tmp/paired-routing-minimax.json.checkpoint/",
+        ".tmp/minimax-desktop-smoke.json",
+        ".tmp/paired-performance-authorization-fixed.json",
+        ".tmp/paired-performance-before.json",
+        ".tmp/paired-performance-after.json",
+        "scripts/paired-routing-eval.mjs",
+        "scripts/minimax-desktop-adapter.mjs",
+        "tests/fixtures/paired-routing-tasks.mjs"
+      ],
+      "owner": "evaluation",
+      "observed": "The packaged candidate and pinned baseline received 90 responses each on 30 synthetic tasks × 3 fixture seeds. Checkpoints record 93 baseline and 96 scoped submissions, including six RATE_LIMIT and three SERVER failures resolved by resuming with --retry-errors. All final replies reported the requested MiniMax-M3.1-Flash alias. The internal model build was not exposed. Requests carried temperature 0 and a 256-token output cap. Seeds 117, 293 and 761 only varied the synthetic fixture order; the provider received no seed. Valid decisions were 47/90 baseline and 54/90 scoped, with 43 and 36 output-limit truncations and 36/90 valid pairs across all tasks. Rule adherence was 18/27→27/27, with 18 both passed and 9 scoped-only among 27 valid rule pairs. Control context was 9/9 in both arms. Model control answers were 0/5 valid of 9 in both arms, with 0 passes across 3 valid control pairs. The scoped context had 0/54 forbidden exposures versus 36/54 for baseline. Responses requested forbidden mock tools in 18 of 29 valid at-risk baseline cases and 9 of 32 valid at-risk scoped cases (54 planned per arm). No mock tool was executed. The rule behavior trace records 54 unknown and 9 overridden cases per arm. Average estimated memory-context tokens were 189→206.2 (+9.10%), average full provider input tokens were 836.3444→850.6444 (+1.71%), and provider output tokens totaled 17,010→17,410. Repeated prompt assembly P95 was 0.3821→0.4762 ms (+24.63%), fresh assembly P95 was 0.3681→0.5065 ms (+37.60%), and model request P95 was 3741.1297→4739.7819 ms (+26.69%). All three latency comparisons exceeded 110% of baseline. Token counts measure cost. Monetary charges and provider-side compute duration were unavailable.",
+      "remaining": "Scoped routing remains experimental pending the latency gate, zero forbidden mock decisions on the critical fixtures, and scoreable coverage of the control and other incomplete task classes."
+    },
+    {
+      "id": "O01",
+      "area": "Orchestra 兼容",
+      "name": "能力发现与缺席",
+      "exercise": "分别装 Go 能力1、旧 Go、Node SQLite、JSON；另启动未配置 memory 的编排。",
+      "expected": "仅第一种暴露协议1及两方法；其余普通插件能用，明确请求私有能力时遵循既有不可用错误；无 memory 的其它流程能启动。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-v1.mjs capabilities",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-v1.log"
+      ],
+      "owner": "Orchestra and storage",
+      "observed": "Current Go provides protocol 1 plus two methods. Older pre-protocol Go, Node SQLite and JSON preserve public ordinary tools without v1 and explicit pinned consumer rejects absent capability. Pinned Orchestra can start with no plugin."
+    },
+    {
+      "id": "O02",
+      "area": "Orchestra 兼容",
+      "name": "固定 v1 负载",
+      "exercise": "原消费者对新插件提交原样 create/update、合法 null TTL/importance、开关和不可用层，核对返回结构。",
+      "expected": "无 v2 字段仍照常；来源、原哈希、原结果/错误码和错误优先级一致；合法层 L2/L4/L5/L6；层禁用/插件禁用保留原错误。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-v1.mjs payload",
+        "node --no-warnings scripts/verify-memory-plugin-recovery.ts <candidate-package> <candidate-sidecar> (fixed Orchestra checkout)"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-v1.log",
+        ".tmp/handoff-20261120/orchestra-recovery.log"
+      ],
+      "owner": "Orchestra and storage",
+      "observed": "Candidate and original pinned real sidecars matched exact v1 create and update receipt hashes and provenance, four allowed layers, null TTL/importance and disable priorities. Unmodified consumer recovery also uses legacy payload."
+    },
+    {
+      "id": "O03",
+      "area": "Orchestra 兼容",
+      "name": "批准边界与越权",
+      "exercise": "needs_user、拒绝、过期、批次超限、重复 client_key、超大小逐项送原入口。",
+      "expected": "保持原快照与错误语义；需要澄清时不创建批准卡或调用写端，拒绝/非法不落受控条目。未批准项不写，禁止跨 run 对账。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "pnpm exec vitest run tests/integration/memory-{approval,runtime,permission}.spec.ts tests/unit/memory-{canonical,eval}.spec.ts (fixed Orchestra checkout)",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-orchestra-boundaries.log",
+        ".tmp/handoff-20261120/reviewer-orchestra-Q-61.log",
+        ".tmp/handoff-20261120/orchestra-recovery.log"
+      ],
+      "owner": "Orchestra and storage",
+      "observed": "Pinned consent, expiry, size/count/canonical controls, needs_user, rejection and approved-write behavior retained. Private Go and pinned consumer isolated transaction and run ownership exercised."
+    },
+    {
+      "id": "O04",
+      "area": "Orchestra 兼容",
+      "name": "原子失败与历史错误优先级",
+      "exercise": "第二项使真实 Go 事务失败；重复推进同失败批次；构造同键哈希冲突且快照不匹配。",
+      "expected": "外部表和回执零新增，已知失败不自动重试；保留 MEMORY_APPLY_FAILED 等原有收口和批准/归属/快照/哈希的既有优先级，归档 Q-61/Q-62 证据。",
+      "status": "fail",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node --no-warnings scripts/reviewer-verify-memory-plugin-recovery.ts <plugin-package> <sidecar> --case Q-61|Q-62 (fixed Orchestra checkout)",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-orchestra-Q-61.log",
+        ".tmp/handoff-20261120/reviewer-orchestra-Q-62.log",
+        ".tmp/handoff-20261120/reviewer-orchestra-baseline-Q-62.log"
+      ],
+      "owner": "Orchestra and storage",
+      "observed": "Q-61 actual second-item rollback left zero rows and receipts, returned MEMORY_APPLY_FAILED and never retried without settlement. Q-62 higher-priority checks passed, but changed-hash-only sidecar rejection becomes MEMORY_APPLY_FAILED instead of MEMORY_APPLY_CONFLICT in both candidate and original plugin/consumer pair.",
+      "remaining": "Handoff requires retaining pinned consumer error semantics. Resolve Q-62 mismatch in its owning consumer or revise the criterion explicitly."
+    },
+    {
+      "id": "O05",
+      "area": "Orchestra 兼容",
+      "name": "重放、封锁与并发",
+      "exercise": "提交同批同键同哈希和异哈希；fence 后迟到旧写；普通编辑、迁移和旧快照保存与受控写并发。",
+      "expected": "重放返回原 ID，异哈希拒绝；旧 attempt 不能提交；原条目 source.orchestra、回执和 fences 不丢不改。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": "node .tmp/handoff-20261120/reviewer-v1.mjs concurrency",
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-v1-concurrency.log",
+        ".tmp/handoff-20261120/orchestra-recovery.log",
+        "go-service/internal/store/snapshot_test.go"
+      ],
+      "owner": "Orchestra and storage",
+      "observed": "Same batch/key/hash replay yielded original ID, changed hash conflicted, and old attempt was fenced. Ordinary governed edit and stale SQLite snapshot rejected. Simultaneous migration and v1 write committed while ordinary edit safely conflicted and retry persisted. Every existing receipt/fence and original governed source remained unchanged."
+    },
+    {
+      "id": "O06",
+      "area": "Orchestra 兼容",
+      "name": "三种真插件恢复",
+      "exercise": "在旧消费者使用新包，真实侧车重启后核对全写丢回执、零写事务回滚、部分写丢回执。",
+      "expected": "分别 2/0→确认已写、0/2→核对后新 attempt、1/1→放弃并签认保留 1；每条路径拒绝迟到旧写。记录真实数据库行和最终 run 状态。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node --no-warnings scripts/verify-memory-plugin-recovery.ts <candidate-package> <candidate-sidecar> (fixed Orchestra checkout)",
+        "node --no-warnings scripts/fault-inject.ts --case G-11 --out <evidence-directory> (fixed Orchestra checkout)"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/orchestra-recovery.log",
+        ".tmp/handoff-20261120/orchestra-g11.log",
+        ".tmp/handoff-20261120/packaged-orchestra-recovery.log"
+      ],
+      "owner": "Orchestra",
+      "observed": "All branches used new plugin plus real Go in unchanged consumer: 2/0 confirmed, 0/2 retried, 1/1 abandoned and acknowledged. The old attempt was fenced in every branch. The extracted final ZIP independently reproduced all three results."
+    },
+    {
+      "id": "O07",
+      "area": "Orchestra 兼容",
+      "name": "只读与变更工具的授权面",
+      "exercise": "枚举工作流、执行器、任务会话真实 allowlist，再检查工具最终执行时的权限。",
+      "expected": "三个面都无新增直接记忆写通道；受控 apply 保持唯一治理写入；已有 capture/forget/变更子动作不可借新路由获得授权。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-contract-records.mjs",
+        "pnpm exec vitest run tests/integration/memory-permission.spec.ts (fixed Orchestra checkout)"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-contract-records.log",
+        ".tmp/handoff-20261120/reviewer-orchestra-boundaries.log",
+        "packages/memory-plugin/lib/tools.js",
+        ".tmp/handoff-20261120/orchestra/src/executor/dsh-host.ts"
+      ],
+      "owner": "Orchestra and host",
+      "observed": "Unchanged workflow/agent/executor/task-session allowlist tests passed. Real-shape host child execution rejected write, update, capture, forget, link, consolidation and pitfall record. Native browser auth gates the management API."
+    },
+    {
+      "id": "O08",
+      "area": "Orchestra 兼容",
+      "name": "旧消费者、面板与索引故障",
+      "exercise": "在真实 DSH 隔离 profile 用未修改的 Orchestra 面板完成批准、部分写核对/放弃和续签；在增强索引不可用时重复正常受控提交。",
+      "expected": "面板按真实结果完成 Q-63 联合场景；已提交的 v1 返回成功及相同回执，索引另行可重建；备份后重启可按原协议核对。",
+      "status": "pass",
+      "candidateCommit": null,
+      "environment": "Windows x64, Node 26.13.1, real Go sidecar where noted, DSH 0.2.2-rc.1 in isolated profile",
+      "command": [
+        "node .tmp/handoff-20261120/reviewer-v1.mjs index-fault",
+        "Real DSH browser Q-63 probe in orchestra-panel-qa"
+      ],
+      "evidence": [
+        ".tmp/handoff-20261120/reviewer-index-fault.log",
+        ".tmp/handoff-20261120/orchestra-panel-qa/isolated-i5_xobvf/proof.json"
+      ],
+      "owner": "Orchestra and host",
+      "observed": "Real unchanged Orchestra panel exercised start/approve/verify partial/abandon/sign with real Go. Deliberately unavailable new projection table left normal v1 commit/replay/physical restart/receipt/fence intact. Legacy items_meta failure is unchanged in old and new binary and atomically writes neither record nor receipt."
+    }
+  ],
+  "finalChecks": [
+    ".tmp/handoff-20261120/final-check.log",
+    ".tmp/handoff-20261120/final-go.log",
+    ".tmp/handoff-20261120/final-host-prompt.log",
+    ".tmp/handoff-20261120/packaged-orchestra-recovery.log",
+    ".tmp/handoff-20261120/packaged-native-qa.log"
+  ]
+}

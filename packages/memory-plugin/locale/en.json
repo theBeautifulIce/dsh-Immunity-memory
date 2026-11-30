@@ -1,6 +1,21 @@
 {
   "meta": {
     "title": "Memory plugin (dsh-memory-plugin)",
-    "description": "dsh-Immunity-memory: cross-session long-term memory for DeepSeek Harness. Eight layers, four notebooks, FTS5 + vector + graph hybrid retrieval, hot-swappable templates, consolidation audit, usage ledger, git-style diff, local SQLite first."
+    "description": "dsh-Immunity-memory: cross-session memory for DeepSeek Harness with a unified notebook catalog, scoped retrieval, evidence review, and local storage."
+  },
+  "notebooks": {
+    "project": "Projects",
+    "skill": "Skills",
+    "asset": "Asset notes",
+    "persona": "Person profiles",
+    "event": "Events and perspectives",
+    "reference": "Reference notes",
+    "pitfall": "Pitfall notes",
+    "review": "Review and organize"
+  },
+  "routing": {
+    "legacy": "Legacy",
+    "shadow": "Shadow",
+    "scoped": "Scoped routing"
   }
 }

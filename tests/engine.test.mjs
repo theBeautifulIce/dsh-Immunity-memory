@@ -75,7 +75,7 @@ await test('空库也注入长期记忆使用说明', async () => {
   assert.equal(stats.itemCount, 0)
   assert.ok(stats.tokens > 0)
   assert.ok(stats.text.includes('长期记忆（dsh-memory-plugin）'))
-  assert.ok(stats.text.includes('memory_write'))
+  assert.doesNotMatch(stats.text, /\bmemory_(?:write|notes|get)\b/u)
   assert.ok(stats.text.includes('当前没有已保存的相关条目'))
 })
 

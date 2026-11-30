@@ -1,0 +1,890 @@
+[
+  {
+    "id": "valid-rule",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "rule",
+      "key": "rule.example",
+      "summary": "发布前检查测试报告。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "这个项目准备发布时",
+        "action": "读取单元测试报告",
+        "verify": "报告中的目标套件全部通过"
+      }
+    }
+  },
+  {
+    "id": "valid-preference",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "preference",
+      "key": "preference.example",
+      "summary": "代码评审先列阻塞问题。",
+      "scope": "global",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "提交代码评审意见时",
+        "value": "先列阻塞问题，随后列建议"
+      }
+    }
+  },
+  {
+    "id": "valid-fact",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "valid-decision",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "decision",
+      "key": "decision.example",
+      "summary": "本项目的快照使用 JSON。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "context": "交换离线快照",
+        "choice": "使用 UTF-8 JSON",
+        "rationale": "已有下游消费 JSON"
+      }
+    }
+  },
+  {
+    "id": "valid-todo",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "todo",
+      "key": "todo.example",
+      "summary": "本轮结束前核对导出记录。",
+      "scope": "session",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "action": "核对导出的记录数",
+        "doneWhen": "记录数与输入清单相同"
+      }
+    }
+  },
+  {
+    "id": "valid-project",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "project",
+      "key": "project.example",
+      "summary": "持续维护离线文档索引。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "goal": "维护可复现的离线文档索引",
+        "status": "active",
+        "next": [
+          "核对更新样本"
+        ]
+      }
+    }
+  },
+  {
+    "id": "valid-process",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "process",
+      "key": "process.example",
+      "summary": "本次增量索引验证完成。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "parentKey": "project.example",
+        "result": "指定的三个样本已建索引",
+        "next": []
+      }
+    }
+  },
+  {
+    "id": "valid-skill",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "仓库需要发版核对时加载检查流程。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [
+          "发版前核对"
+        ],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [
+          "读取报告",
+          "核对目标套件"
+        ],
+        "checks": [
+          "全部必需套件通过"
+        ],
+        "assetKeys": [
+          "asset.example"
+        ]
+      }
+    }
+  },
+  {
+    "id": "valid-asset",
+    "valid": true,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "asset",
+      "key": "asset.example",
+      "summary": "项目发版清单位于仓库 docs 目录。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "locatorKind": "repo_path",
+        "locator": "docs/release-checklist.md",
+        "usage": "读取清单核对待办项",
+        "inputs": [],
+        "check": "确认该文件在当前检出的仓库中存在"
+      }
+    }
+  },
+  {
+    "id": "invalid-missing-version",
+    "valid": false,
+    "record": {
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-v1-shape-on-v2",
+    "valid": false,
+    "record": {
+      "schemaVersion": 1,
+      "kind": "rule",
+      "key": "rule.example",
+      "summary": "发布前检查测试报告。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "这个项目准备发布时",
+        "action": "读取单元测试报告",
+        "verify": "报告中的目标套件全部通过"
+      }
+    }
+  },
+  {
+    "id": "invalid-unknown-kind",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "observation",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-invalid-scope",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "workspace",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-forged-authority",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "rule",
+      "key": "rule.example",
+      "summary": "发布前检查测试报告。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "这个项目准备发布时",
+        "action": "读取单元测试报告",
+        "verify": "报告中的目标套件全部通过"
+      },
+      "authority": "user"
+    }
+  },
+  {
+    "id": "invalid-forged-state",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "decision",
+      "key": "decision.example",
+      "summary": "本项目的快照使用 JSON。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "context": "交换离线快照",
+        "choice": "使用 UTF-8 JSON",
+        "rationale": "已有下游消费 JSON"
+      },
+      "state": "active"
+    }
+  },
+  {
+    "id": "invalid-forged-server-session",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      },
+      "sessionId": "abc"
+    }
+  },
+  {
+    "id": "invalid-forged-request-id-inside-record",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      },
+      "requestId": "abc"
+    }
+  },
+  {
+    "id": "invalid-empty-evidence",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "rule",
+      "key": "rule.example",
+      "summary": "发布前检查测试报告。",
+      "scope": "project",
+      "evidenceRefs": [],
+      "payload": {
+        "when": "这个项目准备发布时",
+        "action": "读取单元测试报告",
+        "verify": "报告中的目标套件全部通过"
+      }
+    }
+  },
+  {
+    "id": "invalid-duplicate-evidence",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "todo",
+      "key": "todo.example",
+      "summary": "本轮结束前核对导出记录。",
+      "scope": "session",
+      "evidenceRefs": [
+        "e1",
+        "e1"
+      ],
+      "payload": {
+        "action": "核对导出的记录数",
+        "doneWhen": "记录数与输入清单相同"
+      }
+    }
+  },
+  {
+    "id": "invalid-embedded-evidence-object",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        {
+          "quote": "自行拼写的引文"
+        }
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-missing-payload",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "project",
+      "key": "project.example",
+      "summary": "持续维护离线文档索引。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ]
+    }
+  },
+  {
+    "id": "invalid-blank-key",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "asset",
+      "key": " \t",
+      "summary": "项目发版清单位于仓库 docs 目录。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "locatorKind": "repo_path",
+        "locator": "docs/release-checklist.md",
+        "usage": "读取清单核对待办项",
+        "inputs": [],
+        "check": "确认该文件在当前检出的仓库中存在"
+      }
+    }
+  },
+  {
+    "id": "invalid-whitespace-in-key",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.\nexample",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-blank-summary",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "\t",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [
+          "发版前核对"
+        ],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [
+          "读取报告",
+          "核对目标套件"
+        ],
+        "checks": [
+          "全部必需套件通过"
+        ],
+        "assetKeys": [
+          "asset.example"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-long-summary",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": 32,
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-rule-missing-check",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "rule",
+      "key": "rule.example",
+      "summary": "发布前检查测试报告。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "这个项目准备发布时",
+        "action": "读取单元测试报告"
+      }
+    }
+  },
+  {
+    "id": "invalid-preference-unknown-field",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "preference",
+      "key": "preference.example",
+      "summary": "代码评审先列阻塞问题。",
+      "scope": "global",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "when": "提交代码评审意见时",
+        "value": "先列阻塞问题，随后列建议",
+        "importance": 10
+      }
+    }
+  },
+  {
+    "id": "invalid-fact-value-not-scalar",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "fact",
+      "key": "fact.example",
+      "summary": "项目的默认批量大小为 32。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "subject": "本项目的导入器",
+        "attribute": "默认批量大小",
+        "value": {
+          "estimated": 32
+        },
+        "unit": "条"
+      }
+    }
+  },
+  {
+    "id": "invalid-decision-no-rationale",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "decision",
+      "key": "decision.example",
+      "summary": "本项目的快照使用 JSON。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "context": "交换离线快照",
+        "choice": "使用 UTF-8 JSON"
+      }
+    }
+  },
+  {
+    "id": "invalid-todo-no-acceptance",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "todo",
+      "key": "todo.example",
+      "summary": "本轮结束前核对导出记录。",
+      "scope": "session",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "action": "核对导出的记录数"
+      }
+    }
+  },
+  {
+    "id": "invalid-global-project",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "project",
+      "key": "project.example",
+      "summary": "持续维护离线文档索引。",
+      "scope": "global",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "goal": "维护可复现的离线文档索引",
+        "status": "active",
+        "next": [
+          "核对更新样本"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-unknown-project-status",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "project",
+      "key": "project.example",
+      "summary": "持续维护离线文档索引。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "goal": "维护可复现的离线文档索引",
+        "status": "running",
+        "next": [
+          "核对更新样本"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-wrong-process-scope",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "process",
+      "key": "process.example",
+      "summary": "本次增量索引验证完成。",
+      "scope": "session",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "parentKey": "project.example",
+        "result": "指定的三个样本已建索引",
+        "next": []
+      }
+    }
+  },
+  {
+    "id": "invalid-process-missing-parent",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "process",
+      "key": "process.example",
+      "summary": "本次增量索引验证完成。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "result": "指定的三个样本已建索引",
+        "next": []
+      }
+    }
+  },
+  {
+    "id": "invalid-skill-empty-triggers",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "仓库需要发版核对时加载检查流程。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [
+          "读取报告",
+          "核对目标套件"
+        ],
+        "checks": [
+          "全部必需套件通过"
+        ],
+        "assetKeys": [
+          "asset.example"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-skill-empty-steps",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "仓库需要发版核对时加载检查流程。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [
+          "发版前核对"
+        ],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [],
+        "checks": [
+          "全部必需套件通过"
+        ],
+        "assetKeys": [
+          "asset.example"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-skill-scalar-checks",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "仓库需要发版核对时加载检查流程。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [
+          "发版前核对"
+        ],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [
+          "读取报告",
+          "核对目标套件"
+        ],
+        "checks": "已通过",
+        "assetKeys": [
+          "asset.example"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-skill-duplicate-asset-keys",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "skill",
+      "key": "skill.example",
+      "summary": "仓库需要发版核对时加载检查流程。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "triggers": [
+          "发版前核对"
+        ],
+        "excludes": [
+          "仅编辑描述"
+        ],
+        "prerequisites": [
+          "本地有测试报告"
+        ],
+        "steps": [
+          "读取报告",
+          "核对目标套件"
+        ],
+        "checks": [
+          "全部必需套件通过"
+        ],
+        "assetKeys": [
+          "a",
+          "a"
+        ]
+      }
+    }
+  },
+  {
+    "id": "invalid-asset-unknown-locator-kind",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "asset",
+      "key": "asset.example",
+      "summary": "项目发版清单位于仓库 docs 目录。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "locatorKind": "binary",
+        "locator": "docs/release-checklist.md",
+        "usage": "读取清单核对待办项",
+        "inputs": [],
+        "check": "确认该文件在当前检出的仓库中存在"
+      }
+    }
+  },
+  {
+    "id": "invalid-asset-no-usage",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "asset",
+      "key": "asset.example",
+      "summary": "项目发版清单位于仓库 docs 目录。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "locatorKind": "repo_path",
+        "locator": "docs/release-checklist.md",
+        "inputs": [],
+        "check": "确认该文件在当前检出的仓库中存在"
+      }
+    }
+  },
+  {
+    "id": "invalid-asset-forged-verification",
+    "valid": false,
+    "record": {
+      "schemaVersion": 2,
+      "kind": "asset",
+      "key": "asset.example",
+      "summary": "项目发版清单位于仓库 docs 目录。",
+      "scope": "project",
+      "evidenceRefs": [
+        "ev-fixture-17"
+      ],
+      "payload": {
+        "locatorKind": "repo_path",
+        "locator": "docs/release-checklist.md",
+        "usage": "读取清单核对待办项",
+        "inputs": [],
+        "check": "确认该文件在当前检出的仓库中存在",
+        "verified": true
+      }
+    }
+  }
+]
