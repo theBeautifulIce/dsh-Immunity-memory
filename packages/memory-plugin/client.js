@@ -114,6 +114,14 @@ window.__ModuleLoader__.load({
     }
 
     const api = createApi()
+    let themeRequest
+    function loadTheme() {
+      if (!themeRequest) themeRequest = api('ui.styles').then(result => result.css).catch(error => {
+        themeRequest = null
+        throw error
+      })
+      return themeRequest
+    }
     const accessDenied = (error) => error?.status === 401 || error?.status === 403
 
     // ------------------------------------------------------------ 样式 ----
@@ -358,10 +366,10 @@ window.__ModuleLoader__.load({
       return nav.toLowerCase().startsWith('zh') ? 'zh' : 'en'
     }
 
-    function labelOf(value) {
+    function labelOf(value, lang = 'zh') {
       if (value === null || value === undefined) return ''
       if (typeof value === 'string') return value
-      if (typeof value === 'object') return value.zh ?? value.en ?? ''
+      if (typeof value === 'object') return value[lang] ?? value.zh ?? value.en ?? ''
       return String(value)
     }
 
@@ -421,9 +429,9 @@ window.__ModuleLoader__.load({
       return h('span', { style: { display: 'inline-flex', gap: '4px' } }, chips)
     }
 
-    function LayerBadge({ item, large }) {
+    function LayerBadge({ item, large, lang }) {
       const layer = String(item?.layer ?? 'L5')
-      const name = labelOf(item?.layerName)
+      const name = labelOf(item?.layerName, lang)
       return h('span', {
         className: `mp-layer-badge is-${layer.toLowerCase()}${large === true ? ' is-large' : ''}`,
         title: `${layer} ${name}`.trim(),
@@ -472,8 +480,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'mp-template-layer-head' },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
               h('span', { className: `mp-layer-badge is-${layer.id.toLowerCase()}` }, layer.id),
-              h('span', { style: { fontWeight: 600 } }, labelOf(layer.name)),
-              h('span', { className: 'mp-hint' }, labelOf(layer.desc))),
+              h('span', { style: { fontWeight: 600 } }, labelOf(layer.name, lang)),
+              h('span', { className: 'mp-hint' }, labelOf(layer.desc, lang))),
             h('button', {
               type: 'button',
               className: 'mp-btn',
@@ -592,7 +600,7 @@ window.__ModuleLoader__.load({
         setManaging(true)
         setDraft({
           id: entry.id,
-          name: labelOf(entry.name),
+          name: labelOf(entry.name, lang),
           header: entry.header,
           topN: entry.topN,
           maxChars: entry.maxChars,
@@ -617,8 +625,8 @@ window.__ModuleLoader__.load({
 
       async function removeTemplate(entry) {
         if (typeof window !== 'undefined' && !window.confirm(txt(
-          `删除模板「${labelOf(entry.name)}」？使用它的会话会回退到通用模板。`,
-          `Delete template "${labelOf(entry.name)}"? Sessions using it fall back to General.`))) return
+          `删除模板「${labelOf(entry.name, lang)}」？使用它的会话会回退到通用模板。`,
+          `Delete template "${labelOf(entry.name, lang)}"? Sessions using it fall back to General.`))) return
         setSaving(true)
         try {
           await api('templates.delete', { id: entry.id })
@@ -639,7 +647,7 @@ window.__ModuleLoader__.load({
       const headerPercent = injection.headerPercent ?? 0
       const charPercent = maxChars > 0 ? Math.min(100, ((injection.chars ?? 0) / maxChars) * 100) : 0
       const activeName = injection.template?.name
-      const activeLabel = typeof activeName === 'object' ? labelOf(activeName) : (activeName ?? templateId)
+      const activeLabel = typeof activeName === 'object' ? labelOf(activeName, lang) : (activeName ?? templateId)
 
       return h('div', { className: 'mp-card mp-inject' },
         h('div', { className: 'mp-inject-head' },
@@ -659,7 +667,7 @@ window.__ModuleLoader__.load({
               title: txt('记忆模板（保存后立即生效）', 'Memory template (applies immediately)'),
               onChange: (event) => switchTemplate(event.target.value),
             }, templates.map((entry) => h('option', { key: entry.id, value: entry.id },
-              `${labelOf(entry.name)}${entry.custom === true ? txt('（自定义）', ' (custom)') : ''}`))),
+              `${labelOf(entry.name, lang)}${entry.custom === true ? txt('（自定义）', ' (custom)') : ''}`))),
             h('button', {
               type: 'button',
               className: 'mp-btn',
@@ -696,7 +704,7 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'mp-hint' }, txt('还没有自定义模板。新建后可在上方下拉框随时切换。', 'No custom templates yet. Create one and switch to it from the dropdown above.'))
               : customTemplates.map((entry) => h('div', { key: entry.id, className: 'mp-template-row' },
                 h('div', null,
-                  h('div', { style: { fontWeight: 600 } }, labelOf(entry.name)),
+                  h('div', { style: { fontWeight: 600 } }, labelOf(entry.name, lang)),
                   h('div', { className: 'mp-hint' }, `${entry.id} · ${layerCounts(entry)} · topN ${entry.topN} · ${entry.maxChars} chars`)),
                 h('div', { className: 'mp-toolbar' },
                   draft?.id === entry.id ? null : h('button', {
@@ -792,7 +800,7 @@ window.__ModuleLoader__.load({
             layers.map((layer) => h('div', { key: layer.id, style: { display: 'contents' } },
               h('span', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
                 h('span', { className: `mp-layer-badge is-${layer.id.toLowerCase()}` }, layer.id),
-                h('span', null, labelOf(layer.name)),
+                h('span', null, labelOf(layer.name, lang)),
                 layer.count === 0 ? h('span', { className: 'mp-hint' }, txt('未注入', 'none')) : null),
               h('span', { style: { textAlign: 'right', fontWeight: 600 } }, `${layer.tokens ?? 0}`),
               h('span', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: '90px' } },
@@ -827,15 +835,37 @@ window.__ModuleLoader__.load({
           setMatches(hits.items)
         } catch (error) { notify(error.message, 'error') } finally { setBusy(false) }
       }
-      return h('form', { className: 'mp-card', onSubmit: lookup },
+      return h('form', { className: 'mp-card mp-lookup', onSubmit: lookup },
         h('div', { className: 'mp-toolbar' },
           h('input', { className: 'mp-input', value: query, 'aria-label': txt('记忆编号或关键词', 'Memory ID or keywords'),
-            placeholder: txt('粘贴聊天中的记忆编号，或输入关键词', 'Paste a memory ID or enter keywords'),
+            placeholder: txt('全库查找 · 粘贴记忆编号或输入关键词', 'Search the library by memory ID or keyword'),
             onChange: event => { setQuery(event.target.value); setMatches(null) } }),
           h('button', { type: 'submit', className: 'mp-btn', disabled: busy || !query.trim() }, txt('查找或更正记忆', 'Find or correct a memory'))),
         matches && h('div', { className: 'mp-toolbar', 'aria-live': 'polite' }, matches.length
           ? matches.map(item => h('button', { key: item.id, type: 'button', className: 'mp-btn', title: item.id,
             onClick: () => onOpen(item) }, item.title)) : txt('没有找到相关记忆。', 'No matching memories.')))
+    }
+
+    function LibraryHeader({ stats, enabled, lang }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const layers = Array.from({ length: 8 }, (_, index) => 'L' + index)
+      const counts = layers.map(layer => stats.byLayer?.[layer] ?? 0)
+      const max = Math.max(1, ...counts)
+      return h('header', { className: 'mp-library-head' },
+        h('div', { className: 'mp-library-intro' },
+          h('span', { className: 'mp-wordmark', lang: 'en' }, 'IMMUNITY / MEMORY'),
+          h('h1', null, txt('记忆库', 'Memory library')),
+          h('div', { className: 'mp-library-meta' },
+            h('span', { className: 'mp-live', 'data-enabled': enabled }, enabled ? txt('已启用', 'Enabled') : txt('已停用', 'Disabled')),
+            h('span', null, txt('记忆', 'Memories') + ' ' + (stats.memories ?? 0)),
+            h('span', null, txt('记事', 'Notes') + ' ' + (stats.notes ?? 0)),
+            stats.byStatus?.conflicted > 0 && h('span', { className: 'mp-conflict' }, txt('待处理冲突', 'Conflicts') + ' ' + stats.byStatus.conflicted))),
+        h('figure', { className: 'mp-layer-chart' },
+          h('figcaption', null, h('span', null, txt('分层分布', 'Entries by layer')), h('b', null, txt('共 ', 'Total ') + (stats.total ?? 0))),
+          h('ol', null, layers.map((layer, index) => h('li', { key: layer, title: layer + ' · ' + counts[index],
+            style: { '--level': counts[index] / max, '--order': index } },
+            h('span', { className: 'mp-layer-plot', 'aria-hidden': true }, h('i', null)),
+            h('span', { className: 'mp-layer-tick' }, layer), h('span', { className: 'mp-layer-value' }, counts[index]))))))
     }
 
     function MemorySettingsPage() {
@@ -845,6 +875,9 @@ window.__ModuleLoader__.load({
       const [notebookView, setNotebookView] = useState(null)
       const [opened, setOpened] = useState({ item: null, number: 0 })
       const [toast, setToast] = useState(null)
+      const [themeCss, setThemeCss] = useState('')
+      const workview = useRef(null)
+      const leaving = useRef(null)
       const toastTimer = useRef(null)
       const pendingNavigation = useRef(Promise.resolve())
 
@@ -861,7 +894,7 @@ window.__ModuleLoader__.load({
       }, [])
 
       const notify = useCallback((text, kind) => {
-        setToast({ text, kind: kind ?? 'info' })
+        setToast(previous => ({ text, kind: kind ?? 'info', sequence: (previous?.sequence ?? 0) + 1 }))
         if (toastTimer.current !== null) clearTimeout(toastTimer.current)
         toastTimer.current = setTimeout(() => setToast(null), 3600)
       }, [])
@@ -895,6 +928,37 @@ window.__ModuleLoader__.load({
 
       const lang = resolveLang(boot?.settings)
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
+      const appearance = boot?.settings?.ui?.appearance ?? 'endfield-auto'
+      const wantsTheme = Boolean(boot) && appearance !== 'host'
+      useEffect(() => {
+        if (!wantsTheme) return
+        let alive = true
+        loadTheme().then(css => { if (alive) setThemeCss(css) }).catch(() => {})
+        return () => { alive = false }
+      }, [wantsTheme])
+      useEffect(() => () => {
+        leaving.current?.cancel()
+        clearTimeout(toastTimer.current)
+      }, [])
+      const themed = wantsTheme && Boolean(themeCss)
+      function changeTab(next, prepare) {
+        leaving.current?.cancel()
+        leaving.current = null
+        const switchView = () => { prepare?.(); setTab(next) }
+        if (next === tab || !themed || !workview.current?.animate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          switchView()
+          return
+        }
+        const animation = workview.current.animate([{ opacity: 1 }, { opacity: 0, transform: 'translateY(-3px)' }],
+          { duration: 100, easing: 'cubic-bezier(.7,0,.2,1)', fill: 'forwards' })
+        leaving.current = animation
+        animation.onfinish = () => {
+          if (leaving.current !== animation) return
+          leaving.current = null
+          animation.cancel()
+          switchView()
+        }
+      }
 
       if (boot === null) {
         return h('div', { className: 'mp-root' },
@@ -909,10 +973,11 @@ window.__ModuleLoader__.load({
       const settings = boot.settings
       const openEntry = item => {
         const structured = item.record || item.type === 'note'
-        setNotebookView(structured ? item.record?.state === 'candidate' ? 'review'
-          : boot.notebookViews?.find(view => view.id === item.notebook)?.id ?? 'reference' : null)
-        setOpened(previous => ({ item, number: previous.number + 1 }))
-        setTab(structured ? 'notebooks' : 'memory')
+        changeTab(structured ? 'notebooks' : 'memory', () => {
+          setNotebookView(structured ? item.record?.state === 'candidate' ? 'review'
+            : boot.notebookViews?.find(view => view.id === item.notebook)?.id ?? 'reference' : null)
+          setOpened(previous => ({ item, number: previous.number + 1 }))
+        })
       }
       const openId = id => api('items.get', { id }).then(({ item }) => openEntry(item)).catch(error => notify(error.message, 'error'))
       const stats = boot.stats ?? {}
@@ -928,8 +993,15 @@ window.__ModuleLoader__.load({
         { id: 'maintenance', label: txt('维护', 'Maintenance') },
       ]
 
-      return h('div', { className: 'mp-root' },
-        h('div', { className: 'mp-head' },
+      const navigation = h('nav', { className: 'mp-tabs mp-main-tabs', 'aria-label': txt('记忆库导航', 'Library navigation') },
+        tabs.map(entry => h('button', { key: entry.id, type: 'button', 'aria-current': tab === entry.id ? 'page' : undefined,
+          className: 'mp-tab' + (tab === entry.id ? ' is-active' : ''),
+          onClick: () => changeTab(entry.id, () => { setOpened({ item: null, number: 0 }); setNotebookView(null) }),
+        }, entry.label, entry.count === undefined ? null : h('span', { className: 'mp-nav-count' }, ' ' + entry.count))))
+      const injection = h(InjectionCard, { api, lang, boot, notify, onChanged: refreshBoot, onOpenId: openId })
+      return h('div', { className: themed ? 'mp-root mp-endfield' : 'mp-root', 'data-tone': themed ? appearance.slice(9) : undefined },
+        themed && h('style', null, themeCss),
+        themed ? h(LibraryHeader, { stats, enabled: settings.enabled, lang }) : h('div', { className: 'mp-head' },
           h('div', null,
             h('div', { className: 'mp-title' }, txt('记忆', 'Memory')),
             h('div', { className: 'mp-sub' }, txt(
@@ -945,16 +1017,14 @@ window.__ModuleLoader__.load({
                 `${txt('冲突', 'conflicts')} ${stats.byStatus.conflicted}`)
               : null,
             h('span', { className: 'mp-badge' }, settings.enabled ? txt('已启用', 'enabled') : txt('已停用', 'disabled')))),
+        themed && navigation,
         h(MemoryLookup, { api, lang, notify, onOpen: openEntry }),
-        h(InjectionCard, { api, lang, boot, notify, onChanged: refreshBoot, onOpenId: openId }),
-        h('div', { className: 'mp-tabs' }, tabs.map((entry) => h('button', {
-          key: entry.id,
-          type: 'button',
-          className: `mp-tab${tab === entry.id ? ' is-active' : ''}`,
-          onClick: () => { setOpened({item:null,number:0}); setNotebookView(null); setTab(entry.id) },
-        }, entry.count === undefined ? entry.label : `${entry.label} ${entry.count}`))),
-        toast === null ? null : h('div', { className: `mp-toast${toast.kind === 'error' ? ' is-error' : ''}` }, toast.text),
-        tab === 'memory'
+        themed ? h('details', { className: 'mp-context-drawer' },
+          h('summary', null, txt('注入预估与最近会话', 'Prompt estimate and recent session')), injection) : injection,
+        !themed && navigation,
+        toast === null ? null : h('div', { key: 'notice-' + toast.sequence, className: `mp-toast mp-notification${toast.kind === 'error' ? ' is-error' : ''}`,
+          role: toast.kind === 'error' ? 'alert' : 'status' }, toast.text),
+        h('div', { key: tab, ref: workview, className: 'mp-workview' }, tab === 'memory'
           ? h(ItemBrowser, {
             key: tab + opened.number, initialItem: opened.item,
             api,
@@ -986,14 +1056,14 @@ window.__ModuleLoader__.load({
           : null,
         tab === 'audit'
           ? h(AuditPanel, { api, lang, boot, notify, onChanged: refreshBoot,
-            onOpenNotebookReview: () => { setNotebookView('review'); setTab('notebooks') } })
+            onOpenNotebookReview: () => changeTab('notebooks', () => { setNotebookView('review'); setOpened({ item: null, number: 0 }) }) })
           : null,
         tab === 'consolidate'
           ? h(ConsolidationPanel, { api, lang, boot, notify, onChanged: refreshBoot })
           : null,
         tab === 'maintenance'
           ? h(MaintenancePanel, { api, lang, boot, notify, onChanged: refreshBoot })
-          : null,
+          : null),
       )
     }
 
@@ -1848,7 +1918,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'mp-toolbar' },
           h('input', {
             className: 'mp-input is-grow',
-            placeholder: txt('搜索标题、正文或标签，回车检索', 'Search title, body or tags, press Enter'),
+            'aria-label': txt('在当前列表中筛选', 'Filter this list'),
+            placeholder: txt('筛选当前列表 · 标题、正文或标签', 'Filter this list by title, body or tag'),
             value: query,
             onChange: (event) => setQuery(event.target.value),
             onKeyDown: (event) => {
@@ -1883,7 +1954,7 @@ window.__ModuleLoader__.load({
               setLayer(event.target.value)
             },
           }, h('option', { value: '' }, txt('全部分层', 'All layers')),
-            (boot_layers).map((entry) => h('option', { key: entry.id, value: entry.id }, `${entry.id} ${labelOf(entry.name)}`))),
+            (boot_layers).map((entry) => h('option', { key: entry.id, value: entry.id }, `${entry.id} ${labelOf(entry.name, lang)}`))),
           h('select', {
             className: 'mp-select',
             value: status,
@@ -1902,7 +1973,7 @@ window.__ModuleLoader__.load({
             className: 'mp-select',
             value: sort,
             onChange: (event) => setSort(event.target.value),
-          }, (sortChoices).map((entry) => h('option', { key: entry.value, value: entry.value }, labelOf(entry.label)))),
+          }, (sortChoices).map((entry) => h('option', { key: entry.value, value: entry.value }, labelOf(entry.label, lang)))),
           h('button', { type: 'button', className: 'mp-btn is-primary', onClick: startCreate },
             isNote ? txt('新建记事', 'New note') : txt('新建记忆', 'New memory'))),
         isNote
@@ -1914,7 +1985,7 @@ window.__ModuleLoader__.load({
               setNotebook(entry.id)
               setPage(0)
             },
-          }, labelOf(entry.name))))
+          }, labelOf(entry.name, lang))))
           : null,
         listError === '' ? null : h('div', { className: 'mp-toast is-error' }, listError),
         h('div', { className: 'mp-split' },
@@ -1926,17 +1997,22 @@ window.__ModuleLoader__.load({
                   appliedQuery === ''
                     ? (isNote ? txt('还没有记事。', 'No notes yet.') : txt('还没有记忆。让模型记点什么，或点右上角新建。', 'No memories yet. Ask the model to remember something, or create one above.'))
                     : txt('没有匹配的条目。', 'Nothing matched.'))
-                : result.items.map((item) => h('div', {
+                : result.items.map((item, index) => h('div', {
                   key: item.id,
+                  role: 'button', tabIndex: 0, 'aria-pressed': item.id === selectedId,
+                  style: { '--order': Math.min(index, 5) },
                   className: `mp-row${item.id === selectedId ? ' is-active' : ''}`,
                   onClick: () => openItem(item),
+                  onKeyDown: event => {
+                    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openItem(item) }
+                  },
                 },
                   h('div', { className: 'mp-row-title' },
                     h('span', null, item.title),
                     h(StatusChip, { lang, item })),
                   h('div', { className: 'mp-row-body' }, String(item.content).slice(0, 120)),
                   h('div', { className: 'mp-row-meta' },
-                    settings.ui.showLayerBadges ? h(LayerBadge, { item }) : null,
+                    settings.ui.showLayerBadges ? h(LayerBadge, { item, lang }) : null,
                     h('span', null, `${txt('重要度', 'importance')} ${item.importance}`),
                     typeof item.score === 'number' ? h('span', null, `${txt('得分', 'score')} ${item.score}`) : null,
                     h('span', null, formatTime(item.updatedAt))))),
@@ -2272,7 +2348,7 @@ window.__ModuleLoader__.load({
             creating
               ? (isNote ? txt('新建记事', 'New note') : txt('新建记忆', 'New memory'))
               : txt('编辑条目', 'Edit entry'),
-            h(LayerBadge, { item: draft, large: true })),
+            h(LayerBadge, { item: draft, large: true, lang })),
           h('button', { type: 'button', className: 'mp-btn is-ghost', onClick: onClose }, txt('关闭', 'Close'))),
         readOnly
           ? h('div', { className: 'mp-toast' }, txt(
@@ -2371,7 +2447,7 @@ window.__ModuleLoader__.load({
               onChange: (event) => update('layer', event.target.value),
             }, LAYER_FALLBACK
               .filter((entry) => WRITABLE_LAYER_IDS.includes(entry.id) || entry.id === draft.layer)
-              .map((entry) => h('option', { key: entry.id, value: entry.id }, `${entry.id} ${labelOf(entry.name)}`)))),
+              .map((entry) => h('option', { key: entry.id, value: entry.id }, `${entry.id} ${labelOf(entry.name, lang)}`)))),
           h('label', { className: 'mp-field' },
             h('span', { className: 'mp-label' }, txt('重要度', 'Importance')),
             h('input', {
@@ -2390,7 +2466,7 @@ window.__ModuleLoader__.load({
                 className: 'mp-select',
                 value: draft.notebook,
                 onChange: (event) => update('notebook', event.target.value),
-              }, NOTEBOOK_FALLBACK.map((entry) => h('option', { key: entry.id, value: entry.id }, labelOf(entry.name)))),
+              }, NOTEBOOK_FALLBACK.map((entry) => h('option', { key: entry.id, value: entry.id }, labelOf(entry.name, lang)))),
               draft.notebook === 'memory'
                 ? h('span', { className: 'mp-hint' }, txt('一句话就够：谁 / 在哪 / 叫什么 / 多少；需要交代来龙去脉的，放日常记事本。', 'One line is enough: who / where / what it is called / how much. Anything needing context belongs in daily notes.'))
                 : null)
@@ -2853,7 +2929,7 @@ window.__ModuleLoader__.load({
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
               candidates.map((candidate) => h('div', { key: candidate.id, className: 'mp-consolidate-row' },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                  h(LayerBadge, { item: candidate }),
+                  h(LayerBadge, { item: candidate, lang }),
                   h('strong', null, candidate.title),
                   h('span', { className: 'mp-chip' }, `${candidate.signals} 次信号`),
                   h('span', { className: 'mp-chip' }, stateLabel(candidate.state)),
@@ -3305,8 +3381,8 @@ window.__ModuleLoader__.load({
               onClick: () => setCollapsed({ ...collapsed, [group.id]: !folded }),
             },
               h('div', null,
-                h('div', { className: 'mp-card-title' }, labelOf(group.title)),
-                group.desc === undefined ? null : h('div', { className: 'mp-hint' }, labelOf(group.desc))),
+                h('div', { className: 'mp-card-title' }, labelOf(group.title, lang)),
+                group.desc === undefined ? null : h('div', { className: 'mp-hint' }, labelOf(group.desc, lang))),
               h('span', { className: 'mp-chip' }, folded ? '＋' : '－')),
             folded ? null : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
               (group.fields ?? []).map((field) => h(FieldControl, {
@@ -3324,9 +3400,9 @@ window.__ModuleLoader__.load({
 
     function FieldControl({ field, lang, value, onChange }) {
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
-      const label = typeof field.label === 'string' ? field.label : labelOf(field.label)
-      const hint = field.hint === undefined ? '' : labelOf(field.hint)
-      const unit = field.unit === undefined ? '' : labelOf(field.unit)
+      const label = typeof field.label === 'string' ? field.label : labelOf(field.label, lang)
+      const hint = field.hint === undefined ? '' : labelOf(field.hint, lang)
+      const unit = field.unit === undefined ? '' : labelOf(field.unit, lang)
 
       if (field.type === 'boolean') {
         return h('label', { className: 'mp-field' },
@@ -3347,7 +3423,7 @@ window.__ModuleLoader__.load({
             className: 'mp-select',
             value: value ?? '',
             onChange: (event) => onChange(event.target.value),
-          }, (field.options ?? []).map((option) => h('option', { key: option.value, value: option.value }, labelOf(option.label)))),
+          }, (field.options ?? []).map((option) => h('option', { key: option.value, value: option.value }, labelOf(option.label, lang)))),
           hint === '' ? null : h('span', { className: 'mp-hint' }, hint))
       }
 
@@ -3386,7 +3462,7 @@ window.__ModuleLoader__.load({
         h('input', {
           className: 'mp-input',
           value: value ?? '',
-          placeholder: field.placeholder === undefined ? '' : labelOf(field.placeholder),
+          placeholder: field.placeholder === undefined ? '' : labelOf(field.placeholder, lang),
           onChange: (event) => onChange(event.target.value),
         }),
         hint === '' ? null : h('span', { className: 'mp-hint' }, hint))
@@ -3628,7 +3704,7 @@ window.__ModuleLoader__.load({
                 key: issue.id,
                 className: 'mp-badge',
                 style: issue.severity === 'high' ? { color: 'var(--dsw-alias-state-error-primary,#dc2626)' } : undefined,
-              }, `${labelOf(issue.label)} ${issue.count}`))),
+              }, `${labelOf(issue.label, lang)} ${issue.count}`))),
           h('div', { className: 'mp-hint', style: { marginTop: '8px' } }, txt(
             '健康分由冲突、过期、缺保鲜期、长期未访问与重复项计算；注入命中率指最近一次注入的条目在检索中被用到的比例。',
             'Health combines conflicts, expiry, missing TTL, stale and duplicate entries. Hit rate is the share of the last injected entries later retrieved.'))),
@@ -3894,7 +3970,7 @@ window.__ModuleLoader__.load({
           boxSizing: 'border-box',
           overflowY: 'auto',
           overflowX: 'hidden',
-          padding: '24px 28px',
+          padding: 'clamp(8px, 2vw, 24px) clamp(8px, 2.3vw, 28px)',
         },
       }, h('div', { style: { width: '100%', maxWidth: '1180px', margin: '0 auto' } },
         h(MemorySettingsPage)))
@@ -3939,7 +4015,7 @@ window.__ModuleLoader__.load({
       },
       // 只为测试/调试暴露，宿主运行时不会用到。
       __internals: {
-        MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel,
+        LibraryHeader, MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel,
         MaintenancePanel, FieldControl, StatusChip, createApi, apiCandidates, PANEL_ID,
         InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallForm, DiffPanel, DiffView,
         LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, ReviewBatchPanel,

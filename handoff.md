@@ -6,7 +6,9 @@
 
 ## 当前交接
 
-当前候选版为 **0.5.0-rc.8**。技能通过资产键取回完整脚本，已核验事实可以跨会话带入，替换导入默认保留本地模板。复核命令和适用范围见 [RC8 验证记录](docs/reference/memory-0.5.0-rc.8-review.md)。
+当前正式版为 **0.5.0**。从 DSH 侧栏打开记忆库，可查看八层分布、按编号更正条目，并在设置中切换终末地风格与经典外观。主题资源与字体均随安装包提供。[正式发布](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/tag/v0.5.0)
+
+技能通过资产键取回完整脚本，已核验事实可以跨会话带入，替换导入默认保留本地模板。复核命令和适用范围见 [技能验证记录](docs/reference/memory-0.5.0-rc.8-review.md)。
 
 目前默认模式为 `legacy`。原方案剩余两项是受限场景下的真实模型行为与延迟，以及固定 Orchestra 版本对写入冲突的分类。[RC5 的 35 项验收](docs/reference/memory-0.5.0-rc.5-review.md)
 

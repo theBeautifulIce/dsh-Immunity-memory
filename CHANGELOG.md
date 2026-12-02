@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] – 2026-12-02
+
+- Open an Endfield-style memory library with a live eight-layer chart, one search box for pasted IDs and keywords, and a drawer for prompt estimates and session receipts. The theme includes host-matched, light and dark appearances, keyboard navigation and reduced motion. Classic appearance is also available.
+- Read the new Chinese and English guides for three tasks to try across chats, a screenshot of a running DSH panel and installation from the release ZIP.
+- This release includes all changes listed below from RC1 through RC8 and the fixes since 0.4.29. Scoped recall and progressive tool discovery remain opt-in.
+
 ## [0.5.0-rc.8] – 2026-12-02
 
 - Store embedded UTF-8 scripts in reviewed assets or fingerprint repository files at review. Resolve skill dependencies by scope, check named inputs and read full scripts in revision-checked pages across sessions.
@@ -52,7 +58,9 @@ All notable changes to this project are documented here. The format follows
 - Added an offline legacy review command with backup and row verification, plus atomic snapshots across the supported storage backends.
 - See the [candidate acceptance record](docs/reference/memory-0.5.0-rc.1-review.md) for completed tests and outstanding gates.
 
-## [Unreleased]
+## Between 0.4.29 and 0.5.0-rc.1
+
+Governed memory writes from Orchestra now persist their receipts and recovery fences.
 
 Manual links had exactly one lookup path: the `memories` table. But a store keeps three kinds
 of notebooks, and they live in three different tables — memory rows and pitfall notes in
