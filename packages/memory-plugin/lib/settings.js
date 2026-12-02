@@ -280,6 +280,7 @@ export const DEFAULT_SETTINGS = {
   enhancement: { mode: 'legacy', projectBindings: [], ruleVerifiers: [] },
   ui: {
     language: 'auto',
+    appearance: 'endfield-auto',
     pageSize: 20,
     confirmDelete: true,
     showLayerBadges: true,
@@ -462,6 +463,18 @@ export const SETTINGS_SCHEMA = [
         label: { zh: '界面语言', en: 'Interface language' },
         hint: { zh: '设置页与提示文字使用的语言。', en: 'Language used by the settings page and messages.' },
         options: LANGUAGE_OPTIONS,
+      },
+      {
+        path: 'ui.appearance',
+        type: 'select',
+        label: { zh: '面板外观', en: 'Panel appearance' },
+        hint: { zh: '选择记忆面板的外观。动效遵循系统的减少动态效果设置。', en: 'Choose a panel appearance. Motion follows your system preference.' },
+        options: [
+          { value: 'endfield-auto', label: { zh: '终末地风格 · 跟随宿主', en: 'Endfield · match host' } },
+          { value: 'endfield-light', label: { zh: '终末地风格 · 浅色', en: 'Endfield · light' } },
+          { value: 'endfield-dark', label: { zh: '终末地风格 · 深色', en: 'Endfield · dark' } },
+          { value: 'host', label: { zh: '经典外观', en: 'Classic appearance' } },
+        ],
       },
       {
         path: 'ui.pageSize',

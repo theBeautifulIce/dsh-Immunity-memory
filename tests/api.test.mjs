@@ -90,7 +90,7 @@ async function test(title, run) {
 
 try {
   await test('可信 localhost 仍需认证，未认证请求既无法读取也无法签发证据', async () => {
-    for (const method of ['bootstrap', 'items.list', 'records.evidence', 'records.review', 'records.review.batch',
+    for (const method of ['bootstrap', 'ui.styles', 'items.list', 'records.evidence', 'records.review', 'records.review.batch',
       'notebooks.navigation.get', 'notebooks.navigation.save']) {
       const denied = await rawPost({}, { method, params: {} })
       assert.equal(denied.status, 401)
@@ -99,6 +99,15 @@ try {
     }
     const forged = await rawPost({ cookie: 'dsh-test-session=forged' }, { method: 'records.evidence' })
     assert.equal(forged.status, 401)
+  })
+
+  await test('面板按需获取离线样式和完整字体，旧设置自动选择跟随宿主', async () => {
+    const { body } = await call('ui.styles')
+    const font = readFileSync(new URL('../packages/memory-plugin/assets/saira-latin.woff', import.meta.url))
+    assert.ok(body.value.css.includes('data:font/woff;base64,' + font.toString('base64')))
+    assert.ok(body.value.css.includes('prefers-reduced-motion: reduce'))
+    assert.equal(normalizeSettings({ ui: { language: 'en' } }).ui.appearance, 'endfield-auto')
+    assert.equal(normalizeSettings({ ui: { appearance: 'host' } }).ui.appearance, 'host')
   })
 
   await test('bootstrap 一次拿到设置、表单元数据与统计', async () => {

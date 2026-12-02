@@ -6,7 +6,7 @@
  *   DSH 的客户端模块只能拿到 `fetch`，市场里所有带界面的插件（terse-mode、mcp-connector、
  *   dshmarket）都走这条路；桌面壳对 GET 的转发不可靠，所以读操作也用 POST。
  */
-import { readdirSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
 import {
@@ -35,8 +35,10 @@ import { createNotebookNavigation, isNotebookProjectHome } from './notebook-navi
 export const API_PATH = '/dsh-memory-plugin/api/v2'
 /** 兼容早期文档与外部脚本的旧前缀；注册时尽力而为，被占用就跳过。 */
 export const LEGACY_API_PATH = '/memory-plugin/api'
+let panelStylesheet
 export const API_METHODS = [
   'bootstrap',
+  'ui.styles',
   'status',
   'items.list',
   'items.search',
@@ -133,6 +135,15 @@ function createMethods(engineOf, context = {}) {
   }
 
   const methods = {
+    'ui.styles'() {
+      // Desktop and web use the same authenticated POST transport. Load once, outside bootstrap.
+      if (!panelStylesheet) {
+        const css = readFileSync(new URL('../assets/endfield.css', import.meta.url), 'utf8')
+        const font = readFileSync(new URL('../assets/saira-latin.woff', import.meta.url)).toString('base64')
+        panelStylesheet = css.replace('url("saira-latin.woff")', () => 'url("data:font/woff;base64,' + font + '")')
+      }
+      return { css: panelStylesheet }
+    },
     bootstrap() {
       const status = engine().status()
       const settings = engine().getSettings()

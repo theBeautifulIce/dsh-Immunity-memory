@@ -203,6 +203,15 @@ function render(title, element) {
   return html
 }
 
+const chart = render('分层图使用真实统计', React.createElement(mod.__internals.LibraryHeader, {
+  stats: { total: 13, memories: 10, notes: 3, byLayer: { L4: 10, L6: 3 } }, enabled: true, lang: 'en',
+}))
+assert.match(chart, /Total 13/)
+assert.match(chart, /L4 · 10/)
+assert.match(chart, /L6 · 3/)
+assert.match(chart, /L7 · 0/)
+assert.equal((chart.match(/class="mp-layer-plot"/g) ?? []).length, 8)
+
 // 首屏（boot 尚未返回，渲染加载态）
 const shell = render('MemorySettingsPage 加载态', React.createElement(settingsReg.Component))
 assert.ok(shell.includes('mp-root'), '应包含根容器样式类名')
