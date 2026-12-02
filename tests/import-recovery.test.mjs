@@ -27,14 +27,14 @@ for (const [backend, create] of Object.entries({ SQLite: createSqliteStore, Go: 
       await assert.rejects(e.importData(payload, 'replace'), { code: 'PREVIEW_REQUIRED' })
       const preview = () => e.importData(payload, 'replace', { preview: true })
       const apply = token => e.importData(payload, 'replace', { token })
-      const p = await preview()
-      assert.deepEqual([p.imported, p.skipped, p.deleted, p.protected], [1, 2, 1, 1])
-      assert.deepEqual(e.exportData().items, original)
       if (backend === 'JSON') {
-        await assert.rejects(apply(p.token), { code: 'BACKUP_REQUIRED' })
+        await assert.rejects(preview(), { code: 'BACKUP_REQUIRED' })
         assert.deepEqual(e.exportData().items, original)
         return
       }
+      const p = await preview()
+      assert.deepEqual([p.imported, p.skipped, p.deleted, p.protected], [1, 2, 1, 1])
+      assert.deepEqual(e.exportData().items, original)
       const early = basename((await store.backup('manual')).path)
       await e.createItem({ content: 'post-preview edit', layer: 'L4', ttlDays: 7 }, 'user')
       const late = basename((await store.backup('manual')).path)

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
+import { assetFingerprint } from './asset-content.js'
 
 export const RECORD_SCHEMA = JSON.parse(readFileSync(new URL('./record.schema.json', import.meta.url), 'utf8'))
 export const RECORD_NOTEBOOKS = {
@@ -84,6 +85,7 @@ function invalidField(schema, value, field) {
 export function validateRecord(record) {
   const error = invalidField(RECORD_SCHEMA, record, '/record')
   if (error !== null) throw recordError('SCHEMA_INVALID', error, `记录字段不符合规范 ${error}`)
+  if (record.kind === 'asset') checkAsset(record.payload)
   return record
 }
 
@@ -110,12 +112,21 @@ export function checkRecordInput(input, update) {
     (!Number.isSafeInteger(input.ttlDays) || input.ttlDays < 1 || input.ttlDays > 3650)) {
     throw recordError('TTL_REQUIRED', '/ttlDays', 'ttlDays 必须是 1 到 3650 的整数天数')
   }
-  if (record.kind === 'asset') checkAsset(record.payload)
   return record
 }
 
-function checkAsset({ locatorKind, locator }) {
+function checkAsset({ locatorKind, locator, sourceText, versionHint }) {
   const field = '/record/payload/locator'
+  if (locatorKind === 'inline_script') {
+    if (!sourceText?.trim() || !sourceText.isWellFormed() || sourceText.includes('\0')) {
+      throw recordError('SCHEMA_INVALID', '/record/payload/sourceText', '请提供完整的 UTF-8 脚本文本。')
+    }
+    if (versionHint && versionHint.toLowerCase() !== assetFingerprint(sourceText)) {
+      throw recordError('SCHEMA_INVALID', '/record/payload/versionHint', '脚本正文与所填 SHA-256 不符。')
+    }
+  } else if (sourceText !== undefined) {
+    throw recordError('SCHEMA_INVALID', '/record/payload/sourceText', '嵌入脚本请选择 inline_script。')
+  }
   if (locatorKind === 'repo_path' && (path.win32.isAbsolute(locator) || path.posix.isAbsolute(locator)
     || /^[a-z]:/iu.test(locator) || locator.split(/[\\/]/u).includes('..'))) {
     throw recordError('SCHEMA_INVALID', field, '仓库资产必须使用仓库内相对路径')

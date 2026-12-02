@@ -104,6 +104,17 @@ try {
   const captured = await dispatch('memory_capture', { trigger: 'artifact_verified', pendingId: artifactSignal.id,
     records: [{ entryKey: 'real-artifact-source', ...fact('test.outlet', artifactSignal.evidenceRef, '出口', '温度', '18℃') }] })
   assert.equal(human.state, 'active')
+  const originalSettings = engine.getSettings()
+  for (const [mode, fullInject] of [['legacy',true],['scoped',false]]) {
+    await engine.replaceSettings({...originalSettings,enhancement:{...originalSettings.enhancement,mode},prompt:{...originalSettings.prompt,fullInject}})
+    const next = hostScope({workspace,sessionId:'followup-'+mode,turnId:1},engine.getSettings())
+    engine.noteTurnContext({scope:next,kind:'user',text:'检验批次号是什么？'})
+    const prompt = engine.promptDigest(Date.now(),workspace,{scope:next})
+    assert.ok(prompt.includes('TEST-Q9') && prompt.includes(human.itemId), 'Missing fact or ID in '+mode)
+    const matched = (await dispatch('memory_context',{query:'检验批次号是什么？'})).facts
+    assert.ok(matched.some(f=>f.id===human.itemId && f.value==='TEST-Q9'))
+  }
+  await engine.replaceSettings(originalSettings)
   const [artifact] = captured.results
   assert.equal(artifact.state, 'active')
   const get = async (itemId) => (await dispatch('memory_get', { id: itemId })).item
@@ -152,7 +163,7 @@ try {
     pluginVersion: JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')).version, hostSessionVersion: SESSION_FORMAT_VERSION,
     replayIssued: pending.map(({ trigger }) => trigger), reread: 'verified', changedArtifact: 'changed',
     deletedSource: 'missing', contextDeletedSource: 'missing', approvedRuleRetained: true,
-    matchingProjects: choices.projectChoices.total, selectedProject: selected.project.key }, null, 2))
+    matchingProjects: choices.projectChoices.total, selectedProject: selected.project.key, newSessionFact:['legacy','scoped'] }, null, 2))
 } finally {
   stopTools?.()
   try { await plugin.dispose() } finally { rmSync(sandbox, { recursive: true, force: true }) }

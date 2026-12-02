@@ -12,7 +12,7 @@ for (const [query, fact] of [['最后期限', '提交截止日期为周五。'],
     const rows = [entry('yes', fact), entry('no', 'Lunch on Friday.')]
     rows.push({ item: { id: 'pin', pinned: true, content: 'Fixed constraint.' } })
     assert.deepEqual(recall(query, rows), ['yes', 'pin'])
-    assert.deepEqual(recall(query, rows, ['no']), ['no', 'pin'])
+    assert.deepEqual(recall(query, rows, ['no']), ['yes', 'no', 'pin'])
   })
 }
 
@@ -22,7 +22,7 @@ test('no fallback for unrelated queries, partial English words, or partially mat
   assert.deepEqual(recall('rollback', [entry('stats', 'Prices revert to the mean.')]), [])
   assert.deepEqual(recall('backup quarterback', [entry('files', '创建备份。')]), [])
   const pin = { item: { id: 'pin', pinned: true, content: 'Rollback' } }
-  assert.deepEqual(recall('rollback', [pin, ...rows], ['pin']), ['pin'])
+  assert.deepEqual(recall('rollback', [pin, ...rows], ['pin']), ['pin', 'release'])
 })
 
 test('no question keeps only authorized critical items', () => {

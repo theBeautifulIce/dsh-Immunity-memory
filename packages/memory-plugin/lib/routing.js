@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto'
+import { assetFingerprint, assetPage } from './asset-content.js'
+import { isUtf8 } from 'node:buffer'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { isUsable, noteAvailable } from './read-scope.js'
@@ -13,6 +14,13 @@ function includesPhrase(query, phrase) {
   const clean = normalized(phrase)
   if (clean === '') return false
   return /^[a-z0-9 ]+$/.test(clean) ? ` ${query} `.includes(` ${clean} `) : query.includes(clean)
+}
+
+export function skillTriggerMatches(record, text) {
+  if (!text || record?.kind !== 'skill') return false
+  const query = normalized(text)
+  return !record.payload.excludes.some(phrase => includesPhrase(query, phrase))
+    && (includesPhrase(query, record.key) || record.payload.triggers.some(phrase => includesPhrase(query, phrase)))
 }
 
 function temporarilyExcepts(query, key) {
@@ -30,14 +38,34 @@ const byScope = (left, right) => scopeRank(right) - scopeRank(left)
 const newestFirst = (left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))
 const PROJECT_CHOICE_LIMIT = 5
 
-export function inspectAsset(item, scope, inputs = {}, { excerpt = false } = {}) {
+const executableText = data => data.locatorKind === 'inline_script' ||
+  (['repo_path', 'local_path'].includes(data.locatorKind) && /\.(?:[cm]?[jt]s|py|ps1|sh|bash|rb|cmd|bat)$/iu.test(data.locator))
+
+export function matchedFact(item, terms) {
+  const record = item.record
+  if (record?.kind !== 'fact' || record.state !== 'active' || record.verification !== 'verified' || !terms?.length) return false
+  const fields = tokenize([record.payload.subject, record.payload.attribute, record.summary].join(' '))
+  return terms.some(word => fields.has(word))
+}
+
+export function inspectAsset(item, scope, inputs = {}, { excerpt = false, assetOffset, expectedFingerprint } = {}) {
   const data = item.record.payload
   const missingInputs = data.inputs.filter((name) => !Object.hasOwn(inputs ?? {}, name)
-    || inputs[name] == null || inputs[name] === '')
+    || inputs[name] == null || (typeof inputs[name] === 'string' && !inputs[name].trim()))
   const info = {
     ...identity(item), locator: data.locator, locatorKind: data.locatorKind, usage: data.usage,
     inputs: data.inputs, check: data.check, versionHint: data.versionHint ?? null, missingInputs,
     status: 'unknown', fingerprint: null, checkedAt: null,
+  }
+  const readSource = assetOffset !== undefined && scope.authorized && isUsable(item)
+    && item.record.state === 'active' && item.record.verification === 'verified'
+  if (data.locatorKind === 'inline_script') {
+    if (!scope.authorized || typeof data.sourceText !== 'string') return info
+    const bytes = Buffer.from(data.sourceText)
+    const fingerprint = assetFingerprint(bytes)
+    const status = data.versionHint && data.versionHint.toLowerCase() !== fingerprint ? 'stale' : 'verified'
+    return { ...info, fingerprint, status, sourceAvailable: status === 'verified', checkedAt: new Date().toISOString(), byteLength: bytes.length,
+      ...(readSource && status === 'verified' && { source: assetPage(bytes, fingerprint, assetOffset, expectedFingerprint) }) }
   }
   if (!['repo_path', 'local_path'].includes(data.locatorKind) || !scope.authorized) return info
   try {
@@ -46,6 +74,7 @@ export function inspectAsset(item, scope, inputs = {}, { excerpt = false } = {})
     const file = realpathSync.native(data.locatorKind === 'repo_path'
       ? resolve(scope.workspace, data.locator) : data.locator)
     const withinWorkspace = (path) => {
+      if (!scope.workspace) return false
       const within = relative(scope.workspace, path)
       return within !== '..' && !within.startsWith(`..${sep}`) && !isAbsolute(within)
     }
@@ -74,9 +103,10 @@ export function inspectAsset(item, scope, inputs = {}, { excerpt = false } = {})
     } finally {
       closeSync(fd)
     }
-    const fingerprint = 'sha256:' + createHash('sha256').update(bytes).digest('hex')
-    const expected = /^sha256:[a-f0-9]{64}$/i.test(data.versionHint ?? '') ? data.versionHint.toLowerCase() : null
+    const fingerprint = assetFingerprint(bytes)
+    const expected = /^sha256:[a-f0-9]{64}$/i.test(data.versionHint ?? '') ? data.versionHint.toLowerCase() : item.record.review?.assetFingerprint ?? null
     const status = expected === null ? 'unknown' : expected === fingerprint ? 'verified' : 'stale'
+    const readable = withinWorkspace(file) && isUtf8(bytes) && !bytes.includes(0)
     let verifiedExcerpt
     if (excerpt && status === 'verified') {
       const text = bytes.subarray(0, 1700).toString('utf8')
@@ -84,11 +114,27 @@ export function inspectAsset(item, scope, inputs = {}, { excerpt = false } = {})
     }
     return {
       ...info, checkedAt: new Date().toISOString(), fingerprint,
-      status, ...(verifiedExcerpt !== undefined && { verifiedExcerpt }),
+      status, sourceAvailable: status === 'verified' && readable, byteLength: bytes.length, ...(verifiedExcerpt !== undefined && { verifiedExcerpt }),
+      ...(readSource && status === 'verified' && readable
+        && { source: assetPage(bytes, fingerprint, assetOffset, expectedFingerprint) }),
     }
   } catch (error) {
+    if (['ASSET_NOT_TEXT', 'INVALID_ARGUMENT', 'REVISION_CONFLICT'].includes(error.code)) throw error
     return { ...info, checkedAt: new Date().toISOString(), status: ['ENOENT', 'ENOTDIR'].includes(error?.code) ? 'missing' : 'unknown' }
   }
+}
+
+export function resolveSkillAsset(assets, key, scope, inputs, { review = false } = {}) {
+  const found = assets.filter(item => item.record.key === key).sort(byScope)
+  if (!found.length) return { key, status: 'missing' }
+  if (found.length > 1 && scopeRank(found[0]) === scopeRank(found[1])) return { key, status: 'unknown' }
+  const item = found[0]
+  if (review && !executableText(item.record.payload)) return { key, status: item.record.verification }
+  const info = inspectAsset(item, scope, inputs)
+  if (item.record.verification !== 'verified' || (executableText(item.record.payload) && info.status === 'verified' && !info.sourceAvailable)) {
+    return { ...info, status: 'unknown' }
+  }
+  return info
 }
 
 function pickSkill(skills, assets, query, options, scope) {
@@ -112,12 +158,7 @@ function pickSkill(skills, assets, query, options, scope) {
   }
   const { item } = exact[0]
   const data = item.record.payload
-  const usedAssets = data.assetKeys.map((key) => {
-    const found = assets.filter((entry) => entry.record.key === key).sort(byScope)
-    if (found.length === 0) return { key, status: 'missing' }
-    if (found.length > 1 && scopeRank(found[0]) === scopeRank(found[1])) return { key, status: 'unknown' }
-    return inspectAsset(found[0], scope, options.assetInputs?.[key])
-  })
+  const usedAssets = data.assetKeys.map(key => resolveSkillAsset(assets, key, scope, options.assetInputs?.[key]))
   const knownPrerequisites = new Set(Array.isArray(options.verifiedPrerequisites) ? options.verifiedPrerequisites : [])
   const missingPrerequisites = data.prerequisites.filter((value) => !knownPrerequisites.has(value))
   const blockers = [
@@ -214,17 +255,19 @@ export function routeContext(items, scope, settings, options = {}, resolveEviden
     - ({ global: 1, project: 2, session: 3 })[left.scope])
   const skills = pickSkill(usable.filter((item) => item.record.kind === 'skill' && item.record.verification === 'verified'),
     usable.filter((item) => item.record.kind === 'asset'), query, options, scope)
+  const matchingFacts = options.factTerms?.length ? usable.filter(item => matchedFact(item, options.factTerms)).sort(byScope) : []
+  const facts = matchingFacts.slice(0, 12).map(item => ({ ...identity(item), ...item.record.payload }))
   const selection = projectContext(usable, options, query)
   const { project } = selection
   const evidence = []
-  for (const id of [project?.id, ...rules.map((rule) => rule.id), ...project?.recent.map(({ id }) => id) ?? []]) {
+  for (const id of [project?.id, ...rules.map((rule) => rule.id), ...facts.map(item => item.id), ...project?.recent.map(({ id }) => id) ?? []]) {
     if (id === undefined) continue
     const source = resolveEvidence(byId.get(id).record.evidenceRefs, scope)
     missingEvidence.push(...(source.missingEvidence ?? []).map((value) => ({ id, ...value })))
     if (source.evidence?.length > 0) evidence.push({ id, refs: source.evidence })
   }
   return {
-    rules, ...selection, skills: { selected: skills.selected, candidates: skills.candidates }, assets: skills.assets,
+    rules, facts, factCount: matchingFacts.length, ...selection, skills: { selected: skills.selected, candidates: skills.candidates }, assets: skills.assets,
     conflicts, missingEvidence, evidence,
     trace: { mode: scope.contextMode, overridden, applicable },
   }
@@ -317,7 +360,7 @@ export function renderRoute(result, settings, hardMax, additional = [], priorOmi
     const id = item.id ?? item.key
     const ready = skill !== null && item.status === 'verified' && !item.missingInputs?.length
     const missing = item.missingInputs?.length ? '; missing inputs: ' + item.missingInputs.join(', ') : ''
-    const details = ready ? ` ${item.locator}\nUsage: ${item.usage}\nCheck: ${item.check}` : ''
+    const details = ready ? ` ${item.locator}\nUsage: ${item.usage}\nCheck: ${item.check}` + (item.sourceAvailable ? `\nRead verified source: memory_get(id="${id}", assetOffset=0).` : '') : ''
     const status = `[Asset ${id}] ${item.status}${missing}`
     push({ ...item, id }, status + details, ready ? status : undefined)
   }
@@ -327,7 +370,8 @@ export function renderRoute(result, settings, hardMax, additional = [], priorOmi
   }
   const critical = !full ? additional.filter(entry => entry.critical === true) : []
   if (critical.length) {
-    chunks.unshift(...critical)
+    const isAction = entry => applicable.has(entry.id) || (skill && entry.id === skill.id)
+    chunks.splice(0, chunks.length, ...chunks.filter(isAction), ...critical, ...chunks.filter(entry => !isAction(entry)))
     chunks.push(...additional.filter(entry => entry.critical !== true))
   } else {
     chunks.push(...additional)

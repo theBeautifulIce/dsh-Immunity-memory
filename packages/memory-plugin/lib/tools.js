@@ -27,7 +27,7 @@ const RECORD_INPUT = {
     evidenceRefs: { type: 'array', items: { type: 'string' } },
     payload: {
       type: 'object',
-      description: 'rule: when/action/verify. preference: when/value. fact: subject/attribute/value. decision: context/choice/rationale. todo: action/doneWhen. project: goal/status/next. process: parentKey/result/next. skill: triggers/excludes/prerequisites/steps/checks/assetKeys. asset: locatorKind/locator/usage/inputs/check. persona: name/observations (array of source-linked observations)/optional context. event: event/observation/optional opinion and opinionBy (who expressed it)/optional occurredAt. pitfall: problem/solution/optional cause and prevention.',
+      description: 'rule: when/action/verify. preference: when/value. fact: subject/attribute/value. decision: context/choice/rationale. todo: action/doneWhen. project: goal/status/next. process: parentKey/result/next. skill: triggers/excludes/prerequisites/steps/checks/assetKeys (stable asset keys). asset: locatorKind/locator/usage/inputs/check. Save a portable script as inline_script with filename in locator and complete sourceText. For repo_path use a project-relative file and versionHint=sha256:<hex>. persona: name/observations/optional context. event: event/observation/optional opinion, opinionBy and occurredAt. pitfall: problem/solution/optional cause and prevention.',
       additionalProperties: true,
     },
   },
@@ -440,6 +440,7 @@ const captureOutput = {
       saved: { type: 'boolean' },
       trigger: { type: 'string' },
       created: { type: 'number' },
+      itemIds: { type: 'array', items: { type: 'string' } },
       skipped: { type: 'number' },
       errors: { type: 'number' },
       pending: { type: 'number' },
@@ -454,6 +455,7 @@ const captureOutput = {
     const trigger = captureLabel(value?.trigger, 'zh')
     const failure = value?.errorDetails?.map((entry) => `${entry.path} ${entry.code} ${entry.message ?? entry.error ?? ''}`).join('\n')
     return text(`自动记忆（${trigger}）：新建 ${value?.created ?? 0} 条，跳过 ${value?.skipped ?? 0} 条，失败 ${value?.errors ?? 0} 条；待处理信号 ${value?.pending ?? 0} 条。`
+      + (value?.itemIds?.length ? '\n' + value.itemIds.join(', ') : '')
       + (failure ? `\n${failure}` : ''))
   },
 }
@@ -600,7 +602,7 @@ export function registerTools(ctx, engine, log) {
 
   register({
     name: 'memory_get',
-    description: 'Read one memory or notebook entry in full by id.',
+    description: 'Read one entry by ID. For a reviewed script asset request assetOffset=0, then follow nextOffset with expectedFingerprint until null. Concatenate source.text in order.',
     parameters: {
       type: 'object',
       properties: {
@@ -609,13 +611,16 @@ export function registerTools(ctx, engine, log) {
         hash: { type: 'string', description: 'Version hash of the selected structured record.' },
         historyRevision: { type: 'number', description: 'Open a historical revision for evidence review.' },
         inputs: { type: 'object', additionalProperties: true, description: 'Named inputs available for asset readiness. Values are not returned or saved.' },
+        assetOffset: { type: 'integer', minimum: 0, description: 'UTF-8 byte offset of a verified script source page.' },
+        expectedFingerprint: { type: 'string', description: 'Fingerprint from the first page; required for continuation.' },
       },
       required: ['id'],
     },
     output: getOutput,
     async execute(args, exec) {
       const item = await engine.getItemWithEvidence(String(args?.id ?? ''), hostScope(exec, engine.getSettings()),
-        { revision: args?.revision, hash: args?.hash, historyRevision: args?.historyRevision, inputs: args?.inputs })
+        { revision: args?.revision, hash: args?.hash, historyRevision: args?.historyRevision, inputs: args?.inputs,
+          assetOffset: args?.assetOffset, expectedFingerprint: args?.expectedFingerprint })
       if (item === undefined) {
         throw new Error(`找不到条目 ${String(args?.id ?? '')}：请从当前可访问的条目中确认并完整复制 ID`)
       }
@@ -657,7 +662,7 @@ export function registerTools(ctx, engine, log) {
 
   register({
     name: 'memory_context',
-    description: 'Read the current project state, applicable rules, skill versions and assets, and evidence gaps. Uses only the calling host context and has no write or execution side effects.',
+    description: 'Read relevant verified facts, project state, applicable rules, skill versions, required assets and evidence gaps in the current host context.',
     parameters: {
       type: 'object',
       properties: {
@@ -1026,6 +1031,7 @@ export function registerTools(ctx, engine, log) {
         saved: result.created.length > 0 || result.skipped.length > 0,
         trigger: result.run.trigger,
         created: result.created.length,
+        itemIds: result.created.map(entry => entry.id ?? entry.itemId).filter(Boolean),
         skipped: result.skipped.length,
         errors: result.errors.length,
         pending: result.pending,
@@ -1071,6 +1077,16 @@ function text(value) {
  */
 export function toToolItem(item) {
   if (item === null || typeof item !== 'object') return item
+  if (item.record?.kind === 'asset') {
+    const metadata = record => {
+      if (!record?.payload) return record
+      const { sourceText, ...payload } = record.payload
+      return { ...record, payload, ...(record.history && { history: record.history.map(metadata) }),
+        ...(record.pendingRevision && { pendingRevision: metadata(record.pendingRevision) }) }
+    }
+    item = { ...item, record: metadata(item.record),
+      ...(item.historical && { historical: { ...item.historical, record: metadata(item.historical.record) } }) }
+  }
   const label = item.layerName
   return {
     ...item,

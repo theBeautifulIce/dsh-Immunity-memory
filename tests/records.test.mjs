@@ -143,7 +143,8 @@ try {
   assert.equal(engine.getItem(legacy.id).record.authority, 'reviewer')
   const exported = engine.exportData()
   const imported = await engine.importData(exported)
-  assert.ok(imported.imported >= 1)
+  assert.equal(imported.imported, 0)
+  assert.equal(engine.exportData().items.length, exported.items.length)
   assert.equal(engine.getItem(legacy.id).record.authority, 'reviewer')
   assert.equal(engine.recordCandidates().some((item) => item.record.key === 'asset.release'), false)
 

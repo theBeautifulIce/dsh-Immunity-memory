@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0-rc.8] – 2026-12-02
+
+- Store embedded UTF-8 scripts in reviewed assets or fingerprint repository files at review. Resolve skill dependencies by scope, check named inputs and read full scripts in revision-checked pages across sessions.
+- Recall applicable verified facts with their IDs. Rank controlled synonyms alongside literal hits. Keep applicable actions visible under tight budgets and use the same scoped prompt assembly in shadow comparisons.
+- Display the actual per-session delivery state. Find and open memories from chat IDs. Restore ordinary native tool dispatch and expose persisted capture receipts.
+- Keep local templates and settings by default during replacements. Show per-entry and settings differences, freeze independent previews, and recognize existing items on repeated merges. The paired tool benchmark now verifies receipts from a fresh SQLite reader.
+- [Recording examples and verification](docs/reference/memory-0.5.0-rc.8-review.md)
+
 ## [0.5.0-rc.7]
 
 - Require a preview and verified recovery point before replacing memories; select, verify, and restore a snapshot in Maintenance. JSON storage fails closed for destructive replacements.
