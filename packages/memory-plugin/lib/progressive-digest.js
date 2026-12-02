@@ -11,7 +11,7 @@ const concepts = [
 export function selectProgressiveCandidates(authorizedItems, { query, lexicalMatch, isCritical }) {
   if (!query?.trim()) return authorizedItems.filter(isCritical)
   const direct = new Set(authorizedItems.filter(lexicalMatch))
-  const fallback = direct.size > 0 ? [] : concepts.filter(re => re.test(query))
+  const fallback = concepts.filter(re => re.test(query))
   return authorizedItems.filter(item => {
     if (isCritical(item) || direct.has(item)) return true
     if (!fallback.length) return false

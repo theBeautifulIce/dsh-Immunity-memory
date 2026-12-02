@@ -45,6 +45,17 @@ export function toolSurface(service, engine) {
         return definition.execute(args, exec)
       } }
       const when = context => available(name, context, engine.getSettings())
+      if (!progressive && capable && engine.onToolsEnabled) {
+        let remove
+        const sync = enabled => {
+          if (!enabled) { remove?.(); remove = undefined }
+          else if (!remove && alive) remove = service.register(wrapped)
+        }
+        definitions.set(name, wrapped)
+        sync(initial.enabled !== false)
+        const unsubscribe = engine.onToolsEnabled(sync)
+        return () => { unsubscribe(); remove?.() }
+      }
       const remove = service.register(wrapped, capable ? { when } : undefined)
       if (capable && (initial.enabled === false || (progressive && !resident.has(name)))) {
         let conditional = false

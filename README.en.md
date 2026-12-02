@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.7-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.8-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,12 @@
 </p>
 
 > The technical plugin id remains **`dsh-memory-plugin`**; the repository and project name is **`dsh-Immunity-memory`**. The rename only affects branding, not existing installs, config paths, or tool names.
+
+### 0.5.0-rc.8 release candidate
+
+Store scripts as reviewed assets and link them from a skill by stable asset key. Choose embedded UTF-8 source or a repository-relative file. A fresh session can retrieve every byte in fingerprint-checked pages. Required inputs and changed files are checked before skill selection. [Recording and retrieval example](docs/reference/memory-0.5.0-rc.8-review.md#技能与脚本)
+
+Follow-up questions can recall verified facts and their IDs. The dashboard opens entries by ID and shows the host’s per-session delivery state. Repeated merges recognize existing records. Replace imports keep local templates by default and show individual differences when importing settings. [Download RC8](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/tag/v0.5.0-rc.8)
 
 ### 0.5.0-rc.7 source candidate
 

@@ -111,6 +111,16 @@ if (!FAST) {
 
   console.log('\n== 界面渲染测试 ==')
   run('界面渲染测试', ['tests/client.render.mjs'])
+
+  const hostModules = process.env.DSH_HOST_MODULES ?? (process.env.APPDATA &&
+    join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai'))
+  if (hostModules && existsSync(join(hostModules, 'dsh-tool-executor-native', 'lib', 'index.js'))) {
+    run('宿主提示与工具声明', ['scripts/test-host-prompt.mjs', hostModules])
+    run('宿主写入、证据与跨会话找回', ['scripts/test-host-evidence.mjs', hostModules])
+    run('宿主技能与脚本资产', ['scripts/test-host-skill.mjs', hostModules])
+  } else {
+    console.warn('未运行真实 DSH 宿主检查。可用 DSH_HOST_MODULES 指定安装的 @deepseek-ai 模块目录。')
+  }
 }
 
 console.log('')

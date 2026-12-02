@@ -99,10 +99,9 @@ for (const [kind, create] of [['Node SQLite', createSqliteStore], ['JSON', creat
       await engine.createItem({ content: 'An unrelated note', layer: 'L5', type: 'note' }, 'user')
       assert.deepEqual(readPhysical(), originals)
       const payload = { items: [daily, { ...daily, id: 'fresh_import' }] }
-      const { token } = await engine.importData(payload, 'replace', { preview: true })
-      const replace = () => engine.importData(payload, 'replace', { token })
-      if (kind === 'JSON') await assert.rejects(replace(), { code: 'BACKUP_REQUIRED' })
-      else await replace()
+      const preview = () => engine.importData(payload, 'replace', { preview: true })
+      if (kind === 'JSON') await assert.rejects(preview(), { code: 'BACKUP_REQUIRED' })
+      else await engine.importData(payload, 'replace', { token: (await preview()).token })
       store.close?.()
       store = makeStore()
       engine = await createEngine({ store, initialSettings: settings, log: quiet })

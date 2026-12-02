@@ -66,7 +66,9 @@ import {
 import { verifyBackupFile } from './backup-verify.js'
 import { recheckSessionEvidence } from './evidence.js'
 import { canonicalWorkspace, hostScope, isUsable, noteAvailable } from './read-scope.js'
-import { assessRule, inspectAsset, renderRoute, routeContext } from './routing.js'
+import { assessRule, inspectAsset, matchedFact, renderRoute, resolveSkillAsset, routeContext, skillTriggerMatches } from './routing.js'
+import { assetSummaryPayload } from './asset-content.js'
+import { createImportPreviews, sameImportedItem, settingsChanges } from './import-plan.js'
 
 export { jaccard, tokenize }
 
@@ -333,6 +335,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   let turnContext = { sessionId: null, entries: [], at: 0 }
   const turnContexts = new Map()
   const routeTraces = new Map()
+  const toolEnabledListeners = new Set()
+  let lastToolsEnabled
+  function publishToolAvailability() {
+    const enabled = state?.settings?.tools?.enabled !== false
+    if (enabled === lastToolsEnabled) return
+    lastToolsEnabled = enabled
+    for (const listener of toolEnabledListeners) {
+      try { listener(enabled) } catch (error) { log('warn', '更新记忆工具注册失败', message(error)) }
+    }
+  }
   const lastCompletedTraces = new Map()
   const toolObservations = new Map()
   const scopeKey = (scope) => JSON.stringify([scope.profile, scope.sessionId, scope.workspace, scope.projectId, scope.role])
@@ -500,6 +512,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
   }
   const reindexAll = () => {
+    publishToolAvailability()
     itemMap = new Map((state?.items ?? []).map((item) => [item.id, item]))
     structuredItems.clear()
     for (const [id, item] of itemMap) if (item.record) structuredItems.set(id, item)
@@ -799,7 +812,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       type: notebook === null ? 'memory' : 'note',
       notebook: notebook ?? (record.scope === 'project' ? 'project' : null),
       title: record.summary,
-      content: `${record.summary}\n${JSON.stringify(record.payload, null, 2)}`,
+      content: `${record.summary}\n${JSON.stringify(assetSummaryPayload(record), null, 2)}`,
       key: null,
       workspace,
       source: {
@@ -1149,16 +1162,27 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         ? [...(item.record.history ?? [])].reverse().find((entry) => entry.state === 'active' && entry.itemStatus === 'active')
         : undefined
       if (input.action === 'rollback' && !rollback) throw recordError('REVISION_CONFLICT', '/action', '没有可恢复的已采纳修订')
-      if (input.action === 'adopt' && latest.kind === 'skill' && (input.checksPassed !== true
-        || latest.payload.assetKeys.some((key) => !draft.items.some((asset) => asset.record?.kind === 'asset' &&
-          asset.record.key === key && asset.record.profile === latest.profile &&
-          (asset.record.scopeId === latest.scopeId || asset.record.scope === 'global') &&
-          asset.record.state === 'active' && asset.status === 'active')))) {
-        throw recordError('EVIDENCE_INVALID', '/checksPassed', '发布技能需要完成检查及所有可用的依赖资产')
+      const reviewScope = { authorized: true, workspace: canonicalWorkspace(item.workspace) }
+      if (input.action === 'adopt' && latest.kind === 'skill') {
+        if (input.checksPassed !== true) throw recordError('EVIDENCE_INVALID', '/checksPassed', '请先完成技能验收。')
+        const assets = draft.items.filter(asset => asset.record?.kind === 'asset' && isUsable(asset)
+          && asset.record.state === 'active' && asset.record.profile === latest.profile
+          && (asset.record.scopeId === latest.scopeId || asset.record.scope === 'global'))
+        for (const key of latest.payload.assetKeys) {
+          const dependency = resolveSkillAsset(assets, key, reviewScope, {}, { review: true })
+          if (dependency.status !== 'verified') throw recordError('EVIDENCE_INVALID', '/record/payload/assetKeys',
+            `依赖资产 ${key} 当前为 ${dependency.status}，请核对后重新审核。`)
+        }
       }
       const at = new Date().toISOString()
       const state = { adopt: 'active', rollback: 'active', reject: 'rejected', revoke: 'revoked' }[input.action]
       const base = rollback ?? latest
+      let assetFingerprint = rollback?.review?.assetFingerprint
+      if (input.action === 'adopt' && base.kind === 'asset' && base.payload.locatorKind === 'repo_path' && reviewScope.workspace) {
+        const inspected = inspectAsset({ ...item, record: base }, reviewScope)
+        if (inspected.status === 'stale') throw recordError('EVIDENCE_INVALID', '/record/payload/versionHint', '资产文件的校验值已变化。')
+        assetFingerprint = inspected.fingerprint
+      }
       let verification = state === 'active' && !isDescriptiveRecord(base) ? 'verified' : base.verification
       if (state === 'active' && base.evidenceRefs?.length > 0) {
         const stored = adminRecordEvidence(base.evidenceRefs)
@@ -1174,9 +1198,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         ...clone(base), state, revision: latest.revision + 1, actor, at, history,
         authority: isDescriptiveRecord(base) ? 'observation' : state === 'active' ? 'reviewer' : base.authority,
         verification,
-        review: { action: input.action, reason, actor, at,
+        review: { action: input.action, reason, actor, at, ...(assetFingerprint && { assetFingerprint }),
+          ...(latest.kind === 'skill' && input.action === 'adopt' && { checksPassed: true }),
           ...(batch && { batchId: batch.batchId, expectedRevision: input.expectedRevision, scopeId: batch.scopeId,
-            ...(latest.kind === 'skill' && input.action === 'adopt' && { checksPassed: input.checksPassed === true }) }) },
+          }) },
       }
       delete next.pendingRevision
       if (state === 'active' && next.kind === 'process') findRecordParent(draft.items, next, next)
@@ -2039,7 +2064,12 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (scope == null && item.record.pendingRevision) {
         result.pendingEvidence = adminRecordEvidence(item.record.pendingRevision.evidenceRefs)
       }
-      if (item.record.kind === 'asset') result.asset = inspectAsset(item, scope ?? hostScope({ workspace: item.workspace }, settings()), options.inputs)
+      if (item.record.kind === 'asset') {
+        result.asset = inspectAsset(item, scope ?? hostScope({ workspace: item.workspace }, settings()), options.inputs, options)
+        if (options.assetOffset !== undefined && !result.asset.source) {
+          throw createError('ASSET_UNAVAILABLE', '仅可读取当前可见、已采纳且指纹匹配的保存脚本或项目内文本文件。')
+        }
+      }
       if (options.historyRevision !== undefined) {
         const revision = item.record.history?.find((entry) => entry.revision === options.historyRevision)
         if (revision === undefined) return undefined
@@ -2097,7 +2127,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       entry[key] = checked
       if (record.evidenceRefs?.length > 0) record.verification = evidenceVerification(checked)
     }
-    if (settings() !== active || itemMap.get(found.id) !== original || !getItem(id, scope, options)) return undefined
+    if (settings() !== active || itemMap.get(found.id) !== original) return undefined
+    const current = getItem(id, scope, options)
+    if (!current) return undefined
+    if (found.asset?.source && current.asset?.fingerprint !== found.asset.fingerprint) throw createError('REVISION_CONFLICT', '读取期间脚本已更新。')
     return item
   }
 
@@ -3281,10 +3314,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     }
   }
 
-  let importPreview = null
+  const importPreviews = createImportPreviews()
+  const canRestore = () => !!(store.backup && store.listBackups && store.restore)
 
   async function recoveryPoint(tag) {
-    if (!store.backup || !store.listBackups || !store.restore) {
+    if (!canRestore()) {
       throw createError('BACKUP_REQUIRED', '当前存储不能创建并恢复原生备份，已取消操作。')
     }
     const receipt = await store.backup(tag)
@@ -3327,7 +3361,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
       if ((await previewRestore(name)).fingerprint !== report.fingerprint) throw createError('INVALID_BACKUP', '所选备份已变更，未恢复。')
       const result = await store.restore(name)
-      importPreview = null
+      importPreviews.clear()
       await api.reload()
       return { ...result, restored: name, backup }
     } finally {
@@ -3345,16 +3379,34 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (hook.allowed === false) throw createError('WRITE_BLOCKED', hook.reason)
     payload = hook.input.payload
     mode = hook.input.mode === 'replace' ? 'replace' : 'merge'
-    const originalPayload = payload
     const previous = await ensureLoaded()
-    const current = clone(previous)
     const active = settings()
     const incoming = Array.isArray(payload?.items) ? payload.items : []
     if (incoming.length === 0) throw createError('EMPTY_IMPORT', '导入内容里没有 items')
+    const includeSettings = mode === 'replace' && options.includeSettings === true && payload.settings != null
+    const copyConflicts = mode === 'merge' && options.copyConflicts === true
+    const fingerprint = recordHash([previous, active, mode, payload, includeSettings, copyConflicts])
+    const applyPlan = async ({ next, summary }) => {
+      if (summary.imported === 0 && mode === 'merge') return clone(summary)
+      const result = { ...summary }
+      if (mode === 'replace') result.backup = await recoveryPoint('pre_replace')
+      await commitRecordState(previous, next)
+      await writeHooks.runAfter({ action: 'import', actor: 'user', input: { payload, mode }, before: null, item: null, summary: result })
+      return clone(result)
+    }
+    if (options.token) {
+      const plan = importPreviews.take(options.token, fingerprint)
+      if (!plan) throw createError('STALE_PREVIEW', '预览已过期或记忆库、文件、导入选项已变化，请重新预览。')
+      return applyPlan(plan)
+    }
+    const current = clone(previous)
     const imported = []
+    const unchanged = []
+    const conflicts = []
     let skipped = 0
     let ttlFilled = 0
-    const existingIds = new Set(current.items.map((item) => item.id))
+    const existing = new Map(current.items.map(item => [item.id, item]))
+    const existingIds = new Set(existing.keys())
     const protectedItems = current.items.filter((item) => item.source?.orchestra || item.pinned || layerInfo(item.layer).immutable)
     const protectedIds = new Set(protectedItems.map((item) => item.id))
     const idMap = new Map()
@@ -3367,6 +3419,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         skipped += 1
         continue
       }
+      if (existing.has(candidate.id)) normalized.id = candidate.id
+      else if (normalized.id !== candidate.id) normalized.id = 'imp_' + recordHash(candidate).slice(0, 48)
       const sourceId = normalized.id
       if (ambiguousItemIds.has(sourceId) || incomingIds.has(sourceId) || (layerInfo(normalized.layer).immutable && !active.write.allowImmutableEdit)
         || (mode === 'replace' && protectedIds.has(sourceId))) {
@@ -3375,7 +3429,24 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         continue
       }
       incomingIds.add(sourceId)
-      if ((mode !== 'replace' && existingIds.has(sourceId)) || /^orch_/u.test(sourceId)) normalized.id = newId()
+      if (!normalized.record && mode === 'merge' && (existing.has(sourceId) || sourceId.startsWith('orch_'))) {
+        const old = existing.get(sourceId)
+        if (old && sameImportedItem(old, normalized, candidate)) {
+          unchanged.push(sourceId)
+          idMap.set(sourceId, sourceId)
+          skipped++
+          continue
+        }
+        const copyId = 'imp_' + recordHash([sourceId, candidate]).slice(0, 48)
+        if (old) conflicts.push(sourceId)
+        if ((old && !copyConflicts) || existing.has(copyId)) {
+          idMap.set(sourceId, existing.has(copyId) ? copyId : sourceId)
+          skipped++
+          continue
+        }
+        normalized.id = copyId
+      }
+      if (normalized.id === sourceId && ((mode !== 'replace' && existingIds.has(sourceId)) || /^orch_/u.test(sourceId))) normalized.id = newId()
       existingIds.add(normalized.id)
       idMap.set(sourceId, normalized.id)
       normalized.source = normalizeSource({ kind: 'import', workspace: normalized.source.workspace })
@@ -3419,7 +3490,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         }
         normalized.status = 'archived'
         normalized.title = truncate(shape.summary, MAX_TITLE)
-        normalized.content = `${shape.summary}\n${JSON.stringify(shape.payload, null, 2)}`
+        normalized.content = `${shape.summary}\n${JSON.stringify(assetSummaryPayload(shape), null, 2)}`
         normalized.key = null
         normalized.type = RECORD_NOTEBOOKS[shape.kind] ? 'note' : 'memory'
         normalized.notebook = RECORD_NOTEBOOKS[shape.kind] ?? (shape.scope === 'project' ? 'project' : null)
@@ -3451,6 +3522,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         const identity = identityOf(item)
         const duplicate = identities.get(identity)
         if (duplicate) {
+          const compare = entry => {
+            const evidence = current.meta.records?.evidence ?? {}
+            return recordHash([entry.record.summary, entry.record.payload, entry.layer, entry.ttlDays,
+              entry.record.evidenceRefs.map(ref => evidence[ref]?.hash ?? null)])
+          }
+          if (compare(byId.get(duplicate)) === compare(item)) unchanged.push(duplicate)
+          else conflicts.push(duplicate)
           remapDuplicates.set(item.id, duplicate)
           skipped += 1
           continue
@@ -3459,24 +3537,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       }
       accepted.push(item)
     }
-    if (!accepted.length) throw createError('EMPTY_IMPORT', '没有可导入的有效条目，记忆库未更改。')
-    const summary = { imported: accepted.length, skipped, ttlFilled, mode }
-    if (mode === 'replace' || options.preview || options.token) {
-      const keptIds = new Set(accepted.map(item => item.id))
-      summary.deleted = mode === 'replace' ? previous.items.filter(item => !protectedIds.has(item.id) && !keptIds.has(item.id)).length : 0
-      summary.protected = mode === 'replace' ? protectedItems.length : 0
-      const fingerprint = recordHash([previous, active, mode, payload, summary])
-      if (options.preview === true) {
-        importPreview = { token: randomUUID(), fingerprint }
-        return { ...summary, token: importPreview.token }
-      }
-      if (!options.token) throw createError('PREVIEW_REQUIRED', '请先预览替换影响，再确认导入。')
-      if (!importPreview || importPreview.token !== options.token || importPreview.fingerprint !== fingerprint) {
-        throw createError('STALE_PREVIEW', '记忆库或导入内容已变化，请重新预览。')
-      }
-      importPreview = null
-      if (mode === 'replace') summary.backup = await recoveryPoint('pre_replace')
-    }
+    if (!accepted.length && (mode === 'replace' || !(unchanged.length || conflicts.length))) throw createError('EMPTY_IMPORT', '没有可导入的有效条目，记忆库未更改。')
+    const usedEvidence = new Set(accepted.flatMap(item => item.record?.evidenceRefs ?? []))
+    for (const ref of evidenceMap.values()) if (!usedEvidence.has(ref)) delete recordsMeta(current).evidence[ref]
+    if (mode === 'replace' && !options.preview) throw createError('PREVIEW_REQUIRED', '请先预览替换影响，再确认导入。')
+    if (mode === 'replace' && !canRestore()) throw createError('BACKUP_REQUIRED', '当前存储仅支持合并。替换需要可恢复的原生备份。')
     const available = new Set([...base, ...accepted].map((item) => item.id))
     const remap = (id) => {
       const target = idMap.get(id) ?? id
@@ -3491,18 +3556,19 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       item.duplicateOf = remap(item.duplicateOf) ?? undefined
     }
     current.items = [...base, ...accepted]
-    if (payload?.settings !== undefined && mode === 'replace') current.settings = normalizeSettings(payload.settings)
+    const removed = mode === 'replace' ? previous.items.filter(item => !available.has(item.id)).map(item => item.id) : []
+    const proposed = mode === 'replace' && payload.settings ? normalizeSettings({ ...payload.settings, storage: active.storage }) : active
+    const details = { added: accepted.filter(i => !existing.has(i.id)).map(i => i.id), replaced: accepted.filter(i => existing.has(i.id)).map(i => i.id),
+      removed, unchanged, conflicts, protected: mode === 'replace' ? [...protectedIds] : [] }
+    const summary = { imported: accepted.length, skipped, ttlFilled, mode, deleted: removed.length, protected: details.protected.length,
+      details, includeSettings, settingsChanges: settingsChanges(active, proposed) }
+    if (includeSettings) current.settings = proposed
     if (active.privacy.auditLog !== false) current.audit.push({ at: now, actor: 'user', action: 'import', detail: `导入 ${accepted.length} 条（跳过 ${skipped}）` })
-    await commitRecordState(previous, current)
-    await writeHooks.runAfter({
-      action: 'import',
-      actor: 'user',
-      input: { payload: originalPayload, mode },
-      before: null,
-      item: null,
-      summary,
-    })
-    return summary
+    const plan = { next: current, summary, fingerprint }
+    if (!options.preview) return applyPlan(plan)
+    const token = randomUUID()
+    importPreviews.save(token, plan)
+    return { ...clone(summary), token }
   }
 
   /** 模板不可变层的条目数量（用于 API/UI 展示，不包含共享记忆）。 */
@@ -3583,7 +3649,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       })),
     })
     if (!enabled) return empty()
-    const userQuery = scopedPresentation && !fullInject ? turnContextText(now, scope, true) : ''
+    const userQuery = scope == null ? '' : turnContextText(now, scope, true)
     const focusTerms = userQuery === '' ? null
       : [...expandQueryTokens(tokenize(userQuery))].filter((word) => !QUERY_STOP_TOKENS.has(word))
     const configuredImmutable = hasTemplateLayers(template)
@@ -3610,8 +3676,11 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (item.migration?.category && !item.migration.retention
         && ['persona', 'event', 'pitfall', 'reference', 'skill', 'asset'].includes(item.migration.category)) return false
       if (scope != null) {
-        if (item.record != null || !isUsable(item, now) || !layerEnabled(active, item.layer)
+        if (!isUsable(item, now) || !layerEnabled(active, item.layer)
           || !noteAvailable(item, scope, itemMap, now, resolveWorkspace)) return false
+        if (item.record != null) {
+          return matchedFact(item, focusTerms)
+        }
         return true
       }
       if (item.status !== 'active' && item.status !== 'conflicted') return false
@@ -3623,6 +3692,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (scope == null && workspace != null && item.workspace !== null && item.workspace !== workspace) return false
       // 2026-11-09：模板自带 L0/L1/L3 时，数据库里的同层记忆也照样注入（原先会被整层屏蔽）。
       return true
+    }).map(item => {
+      if (scope == null || item.record?.kind !== 'fact') return item
+      const { subject, attribute, value, unit } = item.record.payload
+      return { ...item, content: [subject, attribute, String(value), unit].filter(Boolean).join(' ') }
     })
     const candidates = progressive ? selectProgressiveCandidates(visible, {
       query: userQuery, isCritical,
@@ -3723,7 +3796,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       // 索引条目只留一行要点：细节在关联记事本里，模型按需再取，不占常驻上下文。
       const indexMode = item.indexMode === true
       let body
-      let pointer = ''
+      let pointer = item.record?.kind === 'fact' ? ' [' + item.id + ']' : ''
       if (indexMode) {
         body = truncate(raw.replace(/\s+/g, ' ').trim(), INDEX_BODY_MAX_CHARS)
         const refs = Array.isArray(item.refs) ? item.refs.filter((id) => scope == null || noteTitleMap.has(id)) : []
@@ -3879,13 +3952,14 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const context = scope ?? hostScope({}, active)
     const query = typeof options.query === 'string' ? options.query : turnContextText(now, context, true)
     const items = active.enabled === false ? [] : [...structuredItems.values()]
-    return routeContext(items, context, active, { ...options, now, query, byId: itemMap }, resolveRecordEvidence)
+    const factTerms = options.includeFacts && query ? [...expandQueryTokens(tokenize(query))].filter(word => !QUERY_STOP_TOKENS.has(word)) : []
+    return routeContext(items, context, active, { ...options, now, query, factTerms, byId: itemMap }, resolveRecordEvidence)
   }
 
   function memoryContext(scope, options = {}) {
     const active = settings()
     const context = scope ?? hostScope({}, active)
-    const result = collectRoute(context, options, active)
+    const result = collectRoute(context, { ...options, includeFacts: true }, active)
     const lastCompleted = context.sessionId == null || !context.authorized ? null : lastCompletedTraces.get(scopeKey(context))
     return {
       ...result,
@@ -3905,7 +3979,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const result = memoryContext(scope, options)
     const recent = result.project?.recent ?? []
     const exposed = [
-      ...result.rules, ...result.conflicts, ...result.evidence, ...result.trace.overridden,
+      ...result.rules, ...result.facts, ...result.conflicts, ...result.evidence, ...result.trace.overridden,
       result.project, ...(result.projectChoices?.items ?? []), ...recent, result.skills.selected, ...result.skills.candidates, ...result.assets,
     ]
     const records = new Map(exposed.flatMap((entry) => {
@@ -3956,7 +4030,9 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const previous = routeTraces.get(key)
     const delivery = previous?.turnId === scope.turnId && previous.promptText === promptText
       && previous.captureAdmission === captureAdmission ? previous.delivery : 'prepared'
-    routeTraces.set(key, { ...result, ...(shadow && { shadow }), turnId: scope.turnId, delivery, route, promptText, captureAdmission })
+    routeTraces.delete(key)
+    routeTraces.set(key, { ...result, ...(shadow && { shadow }), sessionId: scope.sessionId, projectId: scope.projectId,
+      turnId: scope.turnId, chars: promptText.length, delivery, route, promptText, captureAdmission })
     while (routeTraces.size > 100) routeTraces.delete(routeTraces.keys().next().value)
   }
 
@@ -3966,24 +4042,40 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     if (scope != null) {
       const active = settings()
       if (active.enabled === false || active.prompt.inject === false) return ''
-      const legacy = buildDigest(now, scope.workspace, {
-        ...options, presentationOnly: true, scopedPresentation: active.enhancement.mode === 'scoped',
-      }, active)
-      if (active.enhancement.mode === 'legacy') return legacy.text
+      const mode = active.enhancement.mode
+      const digest = scopedPresentation => buildDigest(now, scope.workspace, { ...options, presentationOnly: true, scopedPresentation }, active)
+      const legacy = mode === 'scoped' ? null : digest(false)
+      const legacyTrace = legacy && { mode: scope.contextMode, routing: 'legacy',
+        included: legacy.lines.map(({ id }) => ({ id, revision: null, hash: null })), omitted: legacy.omitted ?? [] }
+      const skillQuery = legacy && scope.authorized ? turnContextText(now, scope, true) : ''
+      if (skillQuery) {
+        const matches = [...structuredItems.values()].filter(item => item.record.kind === 'skill'
+          && item.record.verification === 'verified' && isUsable(item, now) && layerEnabled(active, item.layer)
+          && noteAvailable(item, scope, itemMap, now) && skillTriggerMatches(item.record, skillQuery))
+        const ceiling = legacy.full ? FULL_INJECT_HARD_MAX : legacy.maxChars
+        for (const [index, item] of matches.entries()) {
+          const hint = `\n[Skill reference ${item.id} r${item.record.revision}] ${item.record.key} · ${item.record.summary}. Check skill selection, required inputs and reviewed assets before use.`
+          if (index >= 3 || legacy.text.length + hint.length > ceiling || (!legacy.full && legacyTrace.included.length >= legacy.topN)) {
+            legacyTrace.omitted.push(item.id)
+            continue
+          }
+          legacy.text += hint
+          legacyTrace.included.push({ id: item.id, revision: item.record.revision, hash: item.record.hash })
+        }
+      }
+      if (mode === 'legacy') {
+        rememberRouteTrace(scope, legacyTrace, null, null, legacy.text, options.captureAdmission)
+        return legacy.text
+      }
+      const candidate = digest(true)
       const result = collectRoute(scope, { now, full: active.prompt.fullInject !== false }, active)
-      const additional = (legacy.chunks ?? []).map(({ id, source, text, critical, progressive }) => ({ id, source, text, progressive, critical: critical || source === 'template', hash: null, revision: null }))
-      if (legacy.header) additional.unshift({ text: legacy.header })
-      if (legacy.notesIndex) additional.push({ text: legacy.notesIndex })
-      const progressive = active.enhancement.mode === 'scoped' && active.prompt.fullInject === false
-      const scoped = renderRoute(result, active, FULL_INJECT_HARD_MAX, additional, progressive ? legacy.omitted : [])
-      if (!progressive) scoped.trace.omitted.push(...(legacy.omitted ?? []))
+      const additional = (candidate.chunks ?? []).map(({ id, source, text, critical, progressive }) => ({ id, source, text, progressive, critical: critical || source === 'template', hash: null, revision: null }))
+      if (candidate.header) additional.unshift({ text: candidate.header })
+      if (candidate.notesIndex) additional.push({ text: candidate.notesIndex })
+      const scoped = renderRoute(result, active, FULL_INJECT_HARD_MAX, additional, candidate.omitted ?? [])
       scoped.trace.overflow ||= scoped.trace.omitted.length > 0
       if (active.enhancement.mode === 'shadow') {
-        rememberRouteTrace(scope, {
-          mode: scope.contextMode, routing: 'legacy',
-          included: legacy.lines.map(({ id }) => ({ id, revision: null, hash: null })),
-          omitted: legacy.omitted ?? [],
-        }, scoped.trace, result, legacy.text, options.captureAdmission)
+        rememberRouteTrace(scope, legacyTrace, scoped.trace, result, legacy.text, options.captureAdmission)
         return legacy.text
       }
       rememberRouteTrace(scope, { ...scoped.trace, routing: 'scoped' }, null, result, scoped.text, options.captureAdmission)
@@ -4003,6 +4095,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       return clone(summary)
     }
     return buildDigest(now, workspace === undefined ? undefined : normalizeWorkspace(workspace), options)
+  }
+
+  function recentPromptTurns() {
+    return [...routeTraces.values()].reverse().slice(0, 20).map(({ sessionId, projectId, turnId, delivery, chars, included, omitted }) => {
+      const label = id => ({ id, title: itemMap.get(id)?.title ?? id, readable: itemMap.has(id) })
+      return { sessionId, projectId, turnId, delivery, chars, included: included.map(({ id }) => label(id)), omitted: omitted.map(label) }
+    })
   }
 
   // ------------------------------------------------------------ 自动记忆 ----
@@ -4879,6 +4978,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     clearTurnContext,
     finishTurnContext,
     confirmPromptDelivery,
+    recentPromptTurns,
     observeToolOutcome,
     searchItems,
     getItem,
@@ -5089,6 +5189,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     // 数据
     exportData,
     importData: (...args) => serializeRecordWrite(() => importData(...args)),
+    canRestore,
     previewRestore: (name) => serializeRecordWrite(() => previewRestore(name)),
     restoreBackup: (...args) => serializeRecordWrite(() => restoreBackup(...args)),
     promptDigest,
@@ -5097,11 +5198,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     // 而它拿设置会回调到这里；如果 getSettings 再去加载状态就会与 load 递归
     // （RangeError: Maximum call stack size exceeded）。启动时显式 await reload()。
     getSettings: () => clone(settings()),
+    onToolsEnabled(listener) {
+      toolEnabledListeners.add(listener)
+      return () => toolEnabledListeners.delete(listener)
+    },
     replaceSettings: (next) => serializeRecordWrite(async () => {
       await ensureLoaded()
       currentState().settings = normalizeSettings(next)
       store.refreshPath?.()
       await persist()
+      publishToolAvailability()
       return clone(currentState().settings)
     }),
     reload: () => serializeRecordWrite(async () => {

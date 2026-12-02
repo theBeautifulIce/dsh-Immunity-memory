@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-plugin",
-  "version": "0.5.0-rc.7",
+  "version": "0.5.0-rc.8",
   "description": "Eight-layer memory for DeepSeek Harness with seven notebook categories, project-scoped notes, review, and hybrid retrieval.",
   "type": "module",
   "main": "index.js",

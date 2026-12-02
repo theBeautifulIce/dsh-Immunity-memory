@@ -5,6 +5,10 @@
 DSH（DeepSeek Harness）长期记忆插件：八层记忆体系、七类记事本、混合检索（FTS5 + 向量 + 图谱）、
 自动反思维护、自动记忆捕获、记忆固化、写入审计 Hook、踩坑笔记、变更 diff、注入 token 统计与用量账本，外加左侧栏「记忆」整页界面。
 
+## 0.5.0-rc.8
+
+脚本存入资产记忆，技能在 `assetKeys` 中填写资产键。使用 `inline_script` 保存完整正文，或使用 `repo_path` 登记项目内的文件。先审核资产，再审核技能。智能体用 `memory_context` 匹配技能，从返回的资产编号开始分段读取，直到 `nextOffset` 为空。首页可按编号查阅和更正记忆，导入预览列出条目及模板差异。[完整示例](https://github.com/theBeautifulIce/dsh-Immunity-memory/blob/v0.5.0-rc.8/docs/reference/memory-0.5.0-rc.8-review.md#技能与脚本)
+
 ## 0.5.0-rc.7
 
 替换导入需要预览、确认和可恢复备份；维护页可选择旧快照校验并恢复。`enhancement.mode=scoped` 配合 `prompt.fullInject=false` 生成带 ID 的短摘要，按需取详情；工具试验另行开启。

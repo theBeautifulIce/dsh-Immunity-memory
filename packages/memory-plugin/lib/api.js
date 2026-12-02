@@ -149,6 +149,8 @@ function createMethods(engineOf, context = {}) {
           runs: engine().auditRuns({ limit: 20 }),
         },
         injection: engine().injectionStats(),
+        promptTurns: engine().recentPromptTurns(),
+        recoveryAvailable: engine().canRestore(),
         diagnostics: engine().diagnostics(),
         capture: engine().captureStats(),
         writeHooks: { service: 'memoryWriteHooks', ...engine().writeHooks.list() },
@@ -207,7 +209,7 @@ function createMethods(engineOf, context = {}) {
     async 'items.get'(params) {
       const item = await engine().getItemWithEvidence(String(params?.id ?? ''), undefined, {
         revision: params?.revision, hash: params?.hash, inputs: params?.inputs,
-        historyRevision: params?.historyRevision,
+        historyRevision: params?.historyRevision, assetOffset: params?.assetOffset, expectedFingerprint: params?.expectedFingerprint,
       })
       if (item === undefined) throw notFound(params?.id)
       return { item, projectHome: isNotebookProjectHome(item) }
@@ -477,15 +479,17 @@ function createMethods(engineOf, context = {}) {
       }, 'user')
     },
     'data.import.preview'(params) {
-      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge', { preview: true })
+      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge',
+        { preview: true, includeSettings: params?.includeSettings, copyConflicts: params?.copyConflicts })
     },
     'data.import.confirm'(params) {
       if (!params?.token) throw createError('PREVIEW_REQUIRED', '请先预览导入。')
-      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge', { token: params.token })
+      return engine().importData(params?.data ?? {}, params?.mode === 'replace' ? 'replace' : 'merge',
+        { token: params.token, includeSettings: params?.includeSettings, copyConflicts: params?.copyConflicts })
     },
     async 'data.import'(params) {
       const result = await engine().importData(params?.data ?? params ?? {}, params?.mode === 'replace' ? 'replace' : 'merge',
-        { preview: params?.preview === true, token: params?.token })
+        { preview: params?.preview === true, token: params?.token, includeSettings: params?.includeSettings, copyConflicts: params?.copyConflicts })
       return { ...result, stats: engine().stats() }
     },
   }

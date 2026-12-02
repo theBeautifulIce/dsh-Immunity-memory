@@ -571,6 +571,7 @@
         "locatorKind": {
           "enum": [
             "repo_path",
+            "inline_script",
             "local_path",
             "url",
             "host_tool",
@@ -597,8 +598,23 @@
           "minLength": 1,
           "maxLength": 80,
           "pattern": "\\S"
+        },
+        "sourceText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "locatorKind": { "const": "inline_script" } } },
+          "then": { "required": ["sourceText"] }
+        },
+        {
+          "if": { "properties": { "locatorKind": { "not": { "const": "inline_script" } } } },
+          "then": { "not": { "required": ["sourceText"] } }
+        }
+      ]
     }
   }
 }

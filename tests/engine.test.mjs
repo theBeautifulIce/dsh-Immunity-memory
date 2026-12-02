@@ -655,13 +655,14 @@ await test('提示词摘要包含置顶/高重要度条目', async () => {
   assert.ok(digest.includes('pnpm'))
 })
 
-await test('导出可以再次导入（merge）', async () => {
+await test('重复合并自己的导出不会增加普通记忆', async () => {
   const exported = engine.exportData()
   assert.ok(exported.items.length >= 4)
   const before = engine.stats().total
   const result = await engine.importData({ items: exported.items.slice(0, 1) }, 'merge')
-  assert.equal(result.imported, 1)
-  assert.equal(engine.stats().total, before + 1)
+  assert.equal(result.imported, 0)
+  assert.equal(result.skipped, 1)
+  assert.equal(engine.stats().total, before)
 })
 
 await test('导入缺失保鲜期的记忆会补全', async () => {

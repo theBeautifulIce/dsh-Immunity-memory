@@ -528,7 +528,7 @@ window.__ModuleLoader__.load({
      * 顶部注入预算卡：默认只看总 token，展开后按层拆分。
      * 模板切换走 templates.apply；系统提示词下一轮就按新模板生成。
      */
-    function InjectionCard({ api, lang, boot, notify, onChanged }) {
+    function InjectionCard({ api, lang, boot, notify, onChanged, onOpenId }) {
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
       const injection = boot.injection ?? {}
       const templates = boot.templates?.list ?? []
@@ -644,7 +644,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'mp-card mp-inject' },
         h('div', { className: 'mp-inject-head' },
           h('div', null,
-            h('div', { className: 'mp-card-title' }, txt('当前记忆注入消耗', 'Current memory injection cost')),
+            h('div', { className: 'mp-card-title' }, txt('全库注入预估', 'Library-wide injection estimate')),
             h('div', { className: 'mp-inject-main' },
               h('span', { className: 'mp-inject-tokens' }, total.toLocaleString()),
               h('span', { className: 'mp-inject-unit' }, txt('token', 'tokens')),
@@ -673,6 +673,15 @@ window.__ModuleLoader__.load({
             }, expanded ? txt('收起分层', 'Hide layers') : txt('展开分层', 'Show layers')))),
         h('div', { className: 'mp-hint' },
           `${txt('模板', 'template')} ${activeLabel} · ${txt('模式', 'mode')}：${injection.full ? txt('全量注入（整库原样，不裁剪）', 'full (entire store, no trimming)') : txt('预算裁剪', 'budgeted')} · ${txt('估算口径', 'estimate')}：CJK 1 字≈1 token，其它 4 字符≈1 token${injection.enabled ? '' : txt(' · 注入已关闭', ' · injection is off')}`),
+        h('details', null, h('summary', null, txt('查看最近会话实际使用的记忆', 'Recent session memory delivery')),
+          h('button', { type: 'button', className: 'mp-btn', onClick: onChanged }, txt('刷新会话记录', 'Refresh session records')),
+          !(boot.promptTurns?.length) && h('p', null, txt('等待宿主准备下一轮提示。', 'Waiting for the next prompt assembly.')),
+          (boot.promptTurns ?? []).map(turn => h('details', { key: JSON.stringify([turn.sessionId, turn.turnId, turn.projectId]) },
+            h('summary', null, [turn.sessionId, turn.turnId, turn.delivery === 'observed' ? txt('已确认发送', 'Delivery observed') : txt('已准备', 'Prepared'), turn.chars + txt(' 字符', ' chars')].join(' · ')),
+            h('div', { className: 'mp-toolbar' }, txt('选中', 'Included'), turn.included.map(i => i.readable
+              ? h('button', { key: i.id, type: 'button', className: 'mp-btn', title: i.id, onClick: () => onOpenId(i.id) }, i.title)
+              : h('span', { key: i.id, title: i.id }, i.title))),
+            turn.omitted.length > 0 && h('p', null, txt('因预算省略', 'Omitted by budget') + ' · ' + turn.omitted.map(i => i.title + ' [' + i.id + ']').join(', '))))),
         managing
           ? h('div', { className: 'mp-template-manage' },
             h('div', { className: 'mp-toolbar', style: { justifyContent: 'space-between' } },
@@ -796,11 +805,45 @@ window.__ModuleLoader__.load({
           'Estimated from the injected text to control the context budget; not an exact billing token count.')))
     }
 
+    function MemoryLookup({ api, lang, onOpen, notify }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [query, setQuery] = useState('')
+      const [matches, setMatches] = useState(null)
+      const [busy, setBusy] = useState(false)
+      async function lookup(event) {
+        event.preventDefault()
+        const term = query.trim()
+        if (!term || busy) return
+        setBusy(true)
+        setMatches(null)
+        try {
+          if (/^[\w:-]+$/u.test(term)) {
+            try {
+              const { item } = await api('items.get', { id: term })
+              if (item.id === term) { onOpen(item); return }
+            } catch (error) { if (error.code !== 'NOT_FOUND') throw error }
+          }
+          const hits = await api('items.search', { query: term, status: 'all', limit: 8 })
+          setMatches(hits.items)
+        } catch (error) { notify(error.message, 'error') } finally { setBusy(false) }
+      }
+      return h('form', { className: 'mp-card', onSubmit: lookup },
+        h('div', { className: 'mp-toolbar' },
+          h('input', { className: 'mp-input', value: query, 'aria-label': txt('记忆编号或关键词', 'Memory ID or keywords'),
+            placeholder: txt('粘贴聊天中的记忆编号，或输入关键词', 'Paste a memory ID or enter keywords'),
+            onChange: event => { setQuery(event.target.value); setMatches(null) } }),
+          h('button', { type: 'submit', className: 'mp-btn', disabled: busy || !query.trim() }, txt('查找或更正记忆', 'Find or correct a memory'))),
+        matches && h('div', { className: 'mp-toolbar', 'aria-live': 'polite' }, matches.length
+          ? matches.map(item => h('button', { key: item.id, type: 'button', className: 'mp-btn', title: item.id,
+            onClick: () => onOpen(item) }, item.title)) : txt('没有找到相关记忆。', 'No matching memories.')))
+    }
+
     function MemorySettingsPage() {
       const [boot, setBoot] = useState(null)
       const [loadError, setLoadError] = useState('')
       const [tab, setTab] = useState('memory')
       const [notebookView, setNotebookView] = useState(null)
+      const [opened, setOpened] = useState({ item: null, number: 0 })
       const [toast, setToast] = useState(null)
       const toastTimer = useRef(null)
       const pendingNavigation = useRef(Promise.resolve())
@@ -864,6 +907,14 @@ window.__ModuleLoader__.load({
       }
 
       const settings = boot.settings
+      const openEntry = item => {
+        const structured = item.record || item.type === 'note'
+        setNotebookView(structured ? item.record?.state === 'candidate' ? 'review'
+          : boot.notebookViews?.find(view => view.id === item.notebook)?.id ?? 'reference' : null)
+        setOpened(previous => ({ item, number: previous.number + 1 }))
+        setTab(structured ? 'notebooks' : 'memory')
+      }
+      const openId = id => api('items.get', { id }).then(({ item }) => openEntry(item)).catch(error => notify(error.message, 'error'))
       const stats = boot.stats ?? {}
       const storageIdentity = boot.storage?.path ?? settings.storage?.dir ?? ''
       const tabs = [
@@ -894,17 +945,18 @@ window.__ModuleLoader__.load({
                 `${txt('冲突', 'conflicts')} ${stats.byStatus.conflicted}`)
               : null,
             h('span', { className: 'mp-badge' }, settings.enabled ? txt('已启用', 'enabled') : txt('已停用', 'disabled')))),
-        h(InjectionCard, { api, lang, boot, notify, onChanged: refreshBoot }),
+        h(MemoryLookup, { api, lang, notify, onOpen: openEntry }),
+        h(InjectionCard, { api, lang, boot, notify, onChanged: refreshBoot, onOpenId: openId }),
         h('div', { className: 'mp-tabs' }, tabs.map((entry) => h('button', {
           key: entry.id,
           type: 'button',
           className: `mp-tab${tab === entry.id ? ' is-active' : ''}`,
-          onClick: () => { setNotebookView(null); setTab(entry.id) },
+          onClick: () => { setOpened({item:null,number:0}); setNotebookView(null); setTab(entry.id) },
         }, entry.count === undefined ? entry.label : `${entry.label} ${entry.count}`))),
         toast === null ? null : h('div', { className: `mp-toast${toast.kind === 'error' ? ' is-error' : ''}` }, toast.text),
         tab === 'memory'
           ? h(ItemBrowser, {
-            key: tab,
+            key: tab + opened.number, initialItem: opened.item,
             api,
             lang,
             settings,
@@ -914,7 +966,7 @@ window.__ModuleLoader__.load({
           })
           : null,
         tab === 'notebooks'
-          ? h(StructuredNotebooks, { key: storageIdentity, api, lang, views: boot.notebookViews ?? [], initialView: notebookView,
+          ? h(StructuredNotebooks, { key: storageIdentity + '/' + opened.number, api, lang, views: boot.notebookViews ?? [], initialView: notebookView, initialId: opened.item?.id,
             storageIdentity, loadNavigation, saveNavigation, onAccessLost: lostAccess, notify, onChanged: refreshBoot })
           : null,
         tab === 'settings'
@@ -969,6 +1021,7 @@ window.__ModuleLoader__.load({
       excludes: ['排除条件', 'Exclusions'], prerequisites: ['前置条件', 'Prerequisites'],
       steps: ['有序步骤', 'Ordered steps'], checks: ['验收项', 'Checks'], assetKeys: ['资产键', 'Asset keys'],
       locatorKind: ['位置类型', 'Locator type'], locator: ['位置', 'Locator'], usage: ['用法', 'Usage'],
+      inline_script: ['存入资产的脚本', 'Stored script'], sourceText: ['完整脚本原文', 'Complete script source'],
       inputs: ['所需输入', 'Inputs'], check: ['核验方法', 'Check'], versionHint: ['版本或 SHA-256 指纹', 'Version or SHA-256 fingerprint'],
     }
 
@@ -1055,6 +1108,7 @@ window.__ModuleLoader__.load({
           for (const [name, definition] of Object.entries(def.properties)) {
             const property = readDef(definition)
             const raw = fields[name] ?? ''
+            if (name === 'sourceText' && fields.locatorKind !== 'inline_script') continue
             if (raw === '' && !def.required.includes(name)) continue
             if (property.type === 'array') payload[name] = Array.isArray(raw) ? raw : lines(raw)
             else if (type === 'fact' && name === 'value') {
@@ -1062,7 +1116,7 @@ window.__ModuleLoader__.load({
                 const scalar = JSON.parse(raw)
                 payload[name] = typeof scalar === 'number' || typeof scalar === 'boolean' ? scalar : String(raw)
               } catch { payload[name] = String(raw) }
-            } else payload[name] = String(raw).trim()
+            } else payload[name] = name === 'sourceText' ? String(raw) : String(raw).trim()
           }
           const record = { schemaVersion: 2, kind: type, key: key.trim(), summary: summary.trim(), scope,
             evidenceRefs: lines(refs), payload }
@@ -1095,6 +1149,7 @@ window.__ModuleLoader__.load({
         field('/record/key', txt('稳定键', 'Stable key'), key, setKey, { disabled: existing != null }),
         field('/record/summary', txt('摘要', 'Summary'), summary, setSummary),
         ...Object.entries(def.properties).map(([name, definition]) => {
+          if (name === 'sourceText' && fields.locatorKind !== 'inline_script') return null
           const property = readDef(definition)
           const id = '/record/payload/' + name
           const value = fields[name] ?? ''
@@ -1102,7 +1157,7 @@ window.__ModuleLoader__.load({
           const title = label(name === 'event' ? 'eventName' : name)
           return property.enum ? select(id, title, value, saveField, ['', ...property.enum]) :
             field(id, title, Array.isArray(value) ? value.join('\n') : value, saveField,
-              { multiline: property.type === 'array' || ['observation', 'opinion', 'problem', 'cause', 'solution', 'prevention'].includes(name),
+              { multiline: property.type === 'array' || ['sourceText', 'observation', 'opinion', 'problem', 'cause', 'solution', 'prevention'].includes(name),
                 disabled: name === 'parentKey' && (parent != null || existing != null) })
         }),
         !note ? field('/ttlDays', txt('保鲜期（天）', 'TTL (days)'), ttl, setTtl, { inputType: 'number' }) : null,
@@ -1392,11 +1447,11 @@ window.__ModuleLoader__.load({
             button(txt('清除批次结果', 'Clear batch results'), () => remember(null), busy))) : null)
     }
 
-    function StructuredNotebooks({ api, lang, views, initialView, storageIdentity = '', loadNavigation,
+    function StructuredNotebooks({ api, lang, views, initialView, initialId, storageIdentity = '', loadNavigation,
       saveNavigation, onAccessLost, notify, onChanged }) {
       const txt = (zh, en) => lang === 'zh' ? zh : en
       const [view, setView] = useState(initialView ?? views[0]?.id ?? 'project')
-      const [trail, setTrail] = useState([])
+      const [trail, setTrail] = useState(initialId ? [initialId] : [])
       const [reviewEntry, setReviewEntry] = useState(null)
       const [detail, setDetail] = useState(null)
       const [schema, setSchema] = useState(null)
@@ -1629,7 +1684,7 @@ window.__ModuleLoader__.load({
 
     // -------------------------------------------------------- 记忆 / 记事 ----
 
-    function ItemBrowser({ api, lang, settings, kind, notify, onChanged }) {
+    function ItemBrowser({ api, lang, settings, kind, notify, onChanged, initialItem }) {
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
       const isNote = kind === 'note'
       const [query, setQuery] = useState('')
@@ -1642,8 +1697,8 @@ window.__ModuleLoader__.load({
       const [result, setResult] = useState({ items: [], total: 0, limit: settings.ui.pageSize })
       const [loading, setLoading] = useState(false)
       const [listError, setListError] = useState('')
-      const [selectedId, setSelectedId] = useState(null)
-      const [draft, setDraft] = useState(null)
+      const [selectedId, setSelectedId] = useState(initialItem?.id ?? null)
+      const [draft, setDraft] = useState(initialItem ? toDraft(initialItem) : null)
       const [creating, setCreating] = useState(false)
       const [saving, setSaving] = useState(false)
 
@@ -3358,6 +3413,9 @@ window.__ModuleLoader__.load({
         catch (error) { notify(error.message, 'error') }
       }, [api, notify])
       useEffect(() => { loadBackups() }, [loadBackups])
+      const [includeSettings, setIncludeSettings] = useState(false)
+      const [copyConflicts, setCopyConflicts] = useState(false)
+      const recoveryAvailable = boot.recoveryAvailable ?? boot.storage?.engine !== 'json'
 
       const loadAudit = useCallback(async () => {
         try {
@@ -3523,7 +3581,8 @@ window.__ModuleLoader__.load({
         }
         setBusy(true)
         try {
-          const value = await api(confirm ? 'data.import.confirm' : 'data.import.preview', { data: parsed, mode: importMode, token: confirm ? preview?.token : undefined })
+          const value = await api(confirm ? 'data.import.confirm' : 'data.import.preview', {
+            data: parsed, mode: importMode, token: confirm ? preview?.token : undefined, includeSettings, copyConflicts })
           if (!confirm) { setPreview(value); return }
           setPreview(null)
           await loadBackups()
@@ -3700,7 +3759,7 @@ window.__ModuleLoader__.load({
             `${txt('文件', 'file')} ${storage.exists === true ? txt('存在', 'exists') : txt('尚未创建', 'not created yet')} · ${formatBytes(storage.bytes)} · ${storage.modifiedAt === null ? '' : formatTime(storage.modifiedAt)}`),
           h('div', { className: 'mp-toolbar' },
             h('button', { type: 'button', className: 'mp-btn', onClick: exportData }, txt('导出 JSON', 'Export JSON')),
-            h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: backupNow }, txt('立即备份', 'Back up now')),
+            h('button', { type: 'button', className: 'mp-btn', disabled: busy || !recoveryAvailable, onClick: backupNow }, txt('立即备份', 'Back up now')),
             h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => verifyBackupNow() }, txt('校验最新备份', 'Verify latest backup')),
             h('button', { type: 'button', className: 'mp-btn', onClick: exportDiagnostics }, txt('导出诊断包', 'Export diagnostics')),
             h('button', { type: 'button', className: 'mp-btn', onClick: rebuildIndexes }, txt('重建索引', 'Rebuild index')),
@@ -3744,13 +3803,25 @@ window.__ModuleLoader__.load({
               onChange: (event) => { setImportMode(event.target.value); setPreview(null) },
             },
               h('option', { value: 'merge' }, txt('合并', 'Merge')),
-              h('option', { value: 'replace' }, txt('替换', 'Replace'))),
+              h('option', { value: 'replace', disabled: !recoveryAvailable }, txt('替换', 'Replace'))),
+            !recoveryAvailable && h('span', null, txt('当前存储只支持合并', 'This store supports merge only')),
+            h('label', null, h('input', { type: 'checkbox', disabled: busy,
+              checked: importMode === 'replace' ? includeSettings : copyConflicts,
+              onChange: event => { (importMode === 'replace' ? setIncludeSettings : setCopyConflicts)(event.target.checked); setPreview(null) } }),
+              importMode === 'replace' ? txt('同时替换模板和设置', 'Also replace templates and settings') : txt('同编号不同内容另存副本', 'Keep a copy of conflicting contents')),
             h('button', { type: 'button', className: 'mp-btn', disabled: busy || importText.trim() === '', onClick: () => importData(false) },
               txt('预览导入', 'Preview import'))),
           preview && h('div', { className: 'mp-toolbar', role: 'status' },
             h('span', null, txt(
               `导入 ${preview.imported} · 跳过 ${preview.skipped} · 删除 ${preview.deleted} · 保护 ${preview.protected}`,
               `Import ${preview.imported} · skip ${preview.skipped} · delete ${preview.deleted} · protect ${preview.protected}`)),
+            preview.details && h('details', null, h('summary', null, txt('逐项影响', 'Affected entries')),
+              Object.entries(preview.details).filter(([,ids]) => ids.length).map(([key,ids]) =>
+                h('div', { key }, (lang === 'zh' ?
+                  {added:'新增',replaced:'替换',removed:'删除',unchanged:'已存在',conflicts:'同编号冲突',protected:'受保护'}[key] : key) + ' · ' + ids.join(', ')))),
+            preview.settingsChanges?.length > 0 && h('details', null, h('summary', null, preview.includeSettings ?
+              txt('将更改的模板和设置', 'Template and settings changes to apply') : txt('文件中的设置差异（保留当前设置）', 'File settings differences (current settings retained)')),
+              preview.settingsChanges.map(d => h('pre', { key: d.path }, d.path + '\n' + JSON.stringify(d.before) + ' → ' + JSON.stringify(d.after)))),
             h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => importData(true) }, txt('确认导入', 'Confirm import')),
             h('button', { type: 'button', className: 'mp-btn', disabled: busy, onClick: () => setPreview(null) }, txt('取消导入', 'Cancel import')))),
         h('div', { className: 'mp-card' },

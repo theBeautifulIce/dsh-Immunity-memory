@@ -383,8 +383,9 @@ try {
     assert.equal(exported.body.value.export.format, 'dsh-memory-plugin')
     const before = engine.stats().total
     const imported = await call('data.import', { data: exported.body.value.export, mode: 'merge' })
-    assert.equal(imported.body.value.imported, before)
-    assert.equal(engine.stats().total, before * 2)
+    assert.equal(imported.body.value.imported, 0)
+    assert.equal(imported.body.value.details.unchanged.length, before)
+    assert.equal(engine.stats().total, before)
   })
 
   await test('未知方法返回 404 且是 JSON 信封', async () => {

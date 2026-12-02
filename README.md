@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.7-4f46e5?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0--rc.8-4f46e5?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e?style=flat-square" />
   <img alt="DSH plugin" src="https://img.shields.io/badge/DSH-plugin-0ea5e9?style=flat-square" />
   <img alt="local first" src="https://img.shields.io/badge/local--first-yes-8250df?style=flat-square" />
@@ -21,6 +21,12 @@
 </p>
 
 > 技术插件 id 仍为 **`dsh-memory-plugin`**，仓库与项目名为 **`dsh-Immunity-memory`**。改名只影响项目品牌，不影响已有安装、配置路径或工具名。
+
+### 0.5.0-rc.8 候选版
+
+技能记忆写明何时使用、需要什么输入、步骤和验收方式。脚本放在资产记忆里，技能用稳定的资产键引用。小脚本可随记忆保存，仓库内脚本可登记相对路径。新会话按需读取完整正文，文件发生变化时需要重新核对。[技能与脚本录入示例](docs/reference/memory-0.5.0-rc.8-review.md#技能与脚本)
+
+跨会话提问可找回相关的已核验事实及其编号。首页可粘贴编号查阅和更正，也可查看宿主为最近会话准备或已确认发送的记忆。合并自己的导出文件会识别已有条目，替换导入默认保留本地模板，选择导入设置后可查看逐项差异。[下载 RC8 安装包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/tag/v0.5.0-rc.8)
 
 ### 0.5.0-rc.7 源码候选版
 
