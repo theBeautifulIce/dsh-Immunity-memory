@@ -47,6 +47,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/snapshot", s.authorized(s.handleSnapshot))
 	mux.HandleFunc("/snapshot/apply", s.authorized(s.handleApplySnapshot))
+	mux.HandleFunc("/orchestra-memory/facts", s.authorized(s.handleRoleFacts))
 	mux.HandleFunc("/orchestra-memory/capabilities", s.authorized(s.handleGovernedCapabilities))
 	mux.HandleFunc("/orchestra-memory/write", s.authorized(s.handleGovernedWrite))
 	mux.HandleFunc("/orchestra-memory/fence-inspect", s.authorized(s.handleGovernedInspect))
@@ -105,6 +106,26 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": state, "revision": revision, "indexPending": s.store.IndexPending()})
+}
+
+func (s *Server) handleRoleFacts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, 405, "method", "POST only")
+		return
+	}
+	var query store.RoleFactsQuery
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&query); err != nil || query.ScopeID == "" || len(query.IDs) > 64 {
+		writeError(w, 400, "bad_query", "invalid role facts query")
+		return
+	}
+	page, err := s.store.ReadRoleFacts(query)
+	if err != nil {
+		writeError(w, 500, "read_failed", err.Error())
+		return
+	}
+	writeJSON(w, 200, page)
 }
 
 func (s *Server) handleApplySnapshot(w http.ResponseWriter, r *http.Request) {

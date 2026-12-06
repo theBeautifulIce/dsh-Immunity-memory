@@ -180,6 +180,7 @@ func (s *Store) migrate() error {
 		{4, "过滤用 items_meta 表", migrateV4},
 		{5, "编排记忆写入凭据与 attempt 围栏", migrateGoverned},
 		{6, "跨存储快照修订号", migrateSnapshotRevision},
+		{7, "固定角色项目记忆索引", migrateRoleFacts},
 	}
 	// 迁移版本表与 Node 回退层分开：两边版本号含义不同（Node v2=向量表，Go v2=FTS5）。
 	// 共用 schema_migrations 会让 Go 看到旧库的 version=2 而跳过建 items_fts，检索直接报错。
@@ -444,12 +445,12 @@ func loadState(tx *sql.Tx) (*State, error) {
 		return nil, err
 	}
 	items = append(items, memories...)
-	events, err := loadEvents(tx)
+	events, err := loadEvents(tx, "")
 	if err != nil {
 		return nil, err
 	}
 	items = append(items, events...)
-	assets, err := loadAssets(tx)
+	assets, err := loadAssets(tx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -563,9 +564,9 @@ func loadMemoryRows(db execer, where string, args ...any) ([]Item, error) {
 	return out, rows.Err()
 }
 
-func loadEvents(db execer) ([]Item, error) {
+func loadEvents(db execer, where string, args ...any) ([]Item, error) {
 	rows, err := db.Query(`SELECT id, timestamp, COALESCE(title, ''), COALESCE(content, ''), COALESCE(summary, ''),
-		COALESCE(tags, '[]'), COALESCE(importance, 0.5), session_id FROM events`)
+		COALESCE(tags, '[]'), COALESCE(importance, 0.5), session_id FROM events`+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -606,9 +607,9 @@ func loadEvents(db execer) ([]Item, error) {
 	return out, rows.Err()
 }
 
-func loadAssets(db execer) ([]Item, error) {
+func loadAssets(db execer, where string, args ...any) ([]Item, error) {
 	rows, err := db.Query(`SELECT id, name, COALESCE(description, ''), COALESCE(data, '{}'),
-		created_at, COALESCE(last_used, created_at), COALESCE(usage_count, 0), COALESCE(tags, '[]') FROM assets`)
+		created_at, COALESCE(last_used, created_at), COALESCE(usage_count, 0), COALESCE(tags, '[]') FROM assets`+where, args...)
 	if err != nil {
 		return nil, err
 	}

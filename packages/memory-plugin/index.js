@@ -24,6 +24,7 @@ import { createAuditHook } from './lib/audit.js'
 import { createFileLogger } from './lib/log-file.js'
 import { messageText } from './lib/capture.js'
 import { hostScope } from './lib/read-scope.js'
+import { createOrchestraMemoryReader } from './lib/orchestra-reader.js'
 
 export const name = 'dsh-memory-plugin'
 export const inject = ['tools', 'systemPrompt']
@@ -157,7 +158,9 @@ export async function apply(ctx, config) {
   debug('apply: start')
   debug(`runtime: node=${process.versions.node} electron=${process.versions.electron ?? '-'} sqlite=${sqliteProbe()} storage=${storageKind}`)
 
-  ctx.effect(() => registerTools(ctx, engine, log), 'memory-plugin:tools')
+  const delegated = createOrchestraMemoryReader(ctx, engine, query => store.readOrchestraSnapshot(query))
+  ctx.effect(() => ctx.provide('orchestraMemoryReader', delegated.service), 'memory-plugin:orchestra-reader')
+  ctx.effect(() => registerTools(ctx, engine, log, delegated.isIsolated), 'memory-plugin:tools')
 
   // 记忆写入审计：只在设置开启时拦截 memory_write / memory_update，
   // 用一个没有工具权限的干净子智能体判断来源是否成立。任何失败都放行。

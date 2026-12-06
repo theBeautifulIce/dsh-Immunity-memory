@@ -65,7 +65,8 @@ import {
 } from './records.js'
 import { verifyBackupFile } from './backup-verify.js'
 import { recheckSessionEvidence } from './evidence.js'
-import { canonicalWorkspace, hostScope, isUsable, noteAvailable } from './read-scope.js'
+import { canonicalWorkspace, hostScope, isUsable, noteAvailable as scopedNoteAvailable,
+  noteVisibility, shareableNote, sharedByPolicy } from './read-scope.js'
 import { assessRule, inspectAsset, matchedFact, renderRoute, resolveSkillAsset, routeContext, skillTriggerMatches } from './routing.js'
 import { assetSummaryPayload } from './asset-content.js'
 import { createImportPreviews, sameImportedItem, settingsChanges } from './import-plan.js'
@@ -180,6 +181,31 @@ function projectIdOf(item, settings) {
 
 const profileOf = (item) => item.record?.profile ?? item.migration?.profile ?? item.source?.profile ?? 'default'
 
+// Old notes have no record verification. Only the manager can share the exact
+// version of an ordinary note with a resolved owner; changing it voids the grant.
+function editableLegacyNote(item, active, now = Date.now()) {
+  return !item.record && (item.type === 'note' || (item.migration && catalogNotebook(item) !== null))
+    && !item.identityAmbiguous && !item.source?.scopeUnassigned && !item.scopeUnassigned
+    && (!item.migration || (item.migration.needsReview === false && item.migration.profile))
+    && !item.source?.orchestra && !item.pinned && !layerInfo(item.layer).immutable && item.layer !== 'L7'
+    && catalogNotebook(item) !== 'asset' && !['project', 'process', 'asset'].includes(item.migration?.kind)
+    && isUsable(item, now) && projectIdOf(item, active) != null
+}
+function legacyVisibility(item, current, now) {
+  const policy = current.meta?.noteVisibility?.[item.id]
+  if (policy?.visibility === 'private') return 'private'
+  if (policy?.visibility !== 'shared' || policy.version !== item.version || policy.profile !== profileOf(item)
+    || !editableLegacyNote(item, current.settings, now) || projectIdOf(item, current.settings) !== policy.ownerProjectId) return 'inherit'
+  return 'shared'
+}
+function availableFromState(item, scope, byId, current, now, resolveWorkspace) {
+  const policy = !item.record && current.meta?.noteVisibility?.[item.id]
+  if (scope && policy && (policy.profile !== scope.profile || (policy.visibility === 'private'
+    && (!scope.authorized || scope.projectId !== projectIdOf(item, current.settings))))) return false
+  if (scopedNoteAvailable(item, scope, byId, now, resolveWorkspace, current.settings.enhancement.projectIsolation)) return true
+  return scope?.authorized === true && scope.projectId != null && ['user', 'agent'].includes(scope.role)
+    && !item.record && scope.profile === profileOf(item) && legacyVisibility(item, current, now) === 'shared'
+}
 function samePitfallOwner(left, right, active) {
   const leftPitfall = catalogNotebook(left) === 'pitfall'
   const rightPitfall = catalogNotebook(right) === 'pitfall'
@@ -197,7 +223,7 @@ function usableNotes(current, workspace, now = Date.now(), scope, itemMap, resol
     if (item.duplicateOf !== null && item.duplicateOf !== undefined) return false
     if (item.supersededBy !== null && item.supersededBy !== undefined) return false
     if (isExpiredItem(item, now)) return false
-    if (scope != null && !noteAvailable(item, scope, itemMap, now, resolveWorkspace)) return false
+    if (scope != null && !availableFromState(item, scope, itemMap, current, now, resolveWorkspace)) return false
     if (scope == null && workspace != null && item.workspace !== null && item.workspace !== workspace) return false
     return true
   })
@@ -453,6 +479,53 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   // 设置归属：存档里有就以存档为准（用户在设置页改的），否则用行配置里的初始值。
   const fallbackSettings = () => normalizeSettings(initialSettings ?? getSettings?.() ?? {})
   const settings = () => state?.settings ?? fallbackSettings()
+  const noteAvailable = (item, scope, byId, now, resolveWorkspace) => availableFromState(
+    item, scope, byId, currentState(), now, resolveWorkspace)
+  const foreignProject = (item, scope) => scope != null && (item.record?.scope === 'project' ? item.record.projectId !== scope.projectId
+    : !item.record && !scopedNoteAvailable(item, scope, itemMap))
+  function visibilityInfo(item) {
+    const ownerProjectId = item.source?.scopeUnassigned || item.migration?.needsReview ? null : projectIdOf(item, settings())
+    const ownerKind = ownerProjectId ? 'project' : item.record?.scope === 'global' ? 'general' : 'unconfirmed'
+    const editable = shareableNote(item) || editableLegacyNote(item, settings())
+    const visibility = item.record ? noteVisibility(item) : legacyVisibility(item, currentState())
+    const shared = item.record ? sharedByPolicy(item, settings().enhancement.projectIsolation) : visibility === 'shared'
+    const effectiveVisibility = item.record?.scope === 'session' ? 'session'
+      : item.record && (!isUsable(item) || item.record.state !== 'active') ? 'restricted'
+      : shared || (ownerKind === 'general' && item.record?.verification === 'verified') ? 'shared'
+      : ownerKind === 'project' ? 'private' : 'restricted'
+    return { ownerProjectId, ownerKind, visibility, effectiveVisibility, visibilityEditable: editable, version: item.version }
+  }
+  function setNoteVisibility({ id, visibility, expectedVersion, expectedVisibility } = {}, actor = 'user') {
+    return serializeRecordWrite(async () => {
+      if (actor !== 'user') throw recordError('WRITE_FORBIDDEN', '/id', '仅管理面板可修改可见范围')
+      const previous = await ensureLoaded()
+      assertEnabled(settings())
+      const item = itemMap.get(id)
+      if (!item) throw recordError('NOT_FOUND', '/id', '条目不存在或标识不唯一')
+      if (!['inherit', 'shared', 'private'].includes(visibility)) throw recordError('SCHEMA_INVALID', '/visibility', '未知可见范围')
+      const info = visibilityInfo(item)
+      if (item.version !== expectedVersion || info.visibility !== expectedVisibility) {
+        throw recordError('REVISION_CONFLICT', '/expectedVersion', '条目或可见范围已变化，请刷新后重试', true)
+      }
+      if (!info.visibilityEditable) throw recordError('READ_ONLY', '/id', '会话、资产、项目进展、未核实记录或未确认归属的条目保留原可见范围')
+      if (visibility === expectedVisibility) return { id, ...visibilityInfo(item) }
+      const next = clone(previous)
+      const target = next.items.find(entry => entry.id === id)
+      target.version++
+      if (target.record) target.record.visibility = visibility
+      else {
+        const policies = next.meta.noteVisibility ??= {}
+        if (visibility === 'inherit') delete policies[id]
+        else Object.defineProperty(policies, id, { enumerable: true, configurable: true, writable: true,
+          value: { visibility, version: target.version, profile: profileOf(target), ownerProjectId: info.ownerProjectId } })
+      }
+      target.updatedAt = new Date().toISOString()
+      appendRecordAudit(next, `note.visibility.${visibility}`, target, actor, target.updatedAt)
+      await commitRecordState(previous, next)
+      routeTraces.clear(); lastCompletedTraces.clear()
+      return { id, ...visibilityInfo(target) }
+    })
+  }
 
   // 检索层：FTS5 / 倒排 + 语义 + 图谱 + 融合
   // 原生核心缺失时用纯 JS 兜底：功能一致，只是批量计算慢一些。
@@ -766,12 +839,19 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   }
 
   function assertLegacyTarget(item, context) {
+    if (context && (context.writeAuthorized === false || ['subagent', 'managed'].includes(context.role))) {
+      throw recordError('WRITE_FORBIDDEN', '/id', '此次宿主身份没有项目写权限')
+    }
+    if (context && currentState().meta.noteVisibility?.[item.id] && (!context.authorized
+      || context.profile !== profileOf(item) || context.projectId !== projectIdOf(item, settings()))) {
+      throw recordError('SCOPE_MISMATCH', '/id', '共享读取不授予项目写权限')
+    }
     if (item.record || item.source?.orchestra) throw recordError('READ_ONLY', '/id', '此记录需要使用专用管理入口')
     if (context && strictRecords() && (!context.authorized || item.workspace === null || item.source?.scopeUnassigned)) {
       throw recordError('SCOPE_MISMATCH', '/id', '缺少可变更此旧条目的项目授权')
     }
     if (context && (item.migration || (item.source?.projectId && item.source.profile))) {
-      if (!noteAvailable(item, context, itemMap)) {
+      if (!scopedNoteAvailable(item, context, itemMap)) {
         throw recordError('SCOPE_MISMATCH', '/id', '条目不在此次授权的项目内')
       }
       return
@@ -784,7 +864,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   function appendRecordAudit(state, operation, item, actor, at, review = null) {
     if (state.settings.privacy.auditLog === false) return
     const batch = review ? ` · batch ${review.batchId} · expected r${review.expectedRevision}` : ''
-    state.audit.push({ action: operation, detail: `${item.id} · ${item.record.revision}${batch}`, actor, at })
+    state.audit.push({ action: operation, detail: `${item.id} · ${item.record?.revision ?? item.version}${batch}`, actor, at })
     state.audit = state.audit.slice(-MAX_CHANGE_AUDIT)
   }
 
@@ -833,8 +913,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       validTo: null,
       createdAt: previous?.createdAt ?? at,
       updatedAt: at,
-      version: record.revision,
-      record,
+      version: Math.max(record.revision, (previous?.version ?? 0) + 1),
+      record: { ...record, ...(previous?.record?.visibility != null && { visibility: noteVisibility(previous) }) },
     })
     return item
   }
@@ -1055,7 +1135,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         checked = { recheck: { verified: 'verified', stale: 'changed', missing: 'missing' }[result.status] ?? 'unavailable' }
       }
     } else {
-      checked = await recheckSessionEvidence(source, openHostSession)
+      checked = await recheckSessionEvidence(source, openHostSession, settings())
     }
     const verification = checked.recheck === 'verified' ? 'verified'
       : ['missing', 'changed'].includes(checked.recheck) ? 'stale' : 'unknown'
@@ -1207,7 +1287,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       if (state === 'active' && next.kind === 'process') findRecordParent(draft.items, next, next)
       const retained = input.action === 'reject' && latest !== item.record
       const revised = retained
-        ? { ...item, version: next.revision, updatedAt: at, record: { ...item.record, revision: next.revision, history: [...history, { ...next, history: undefined }], pendingRevision: undefined } }
+        ? { ...item, version: Math.max(item.version + 1, next.revision), updatedAt: at, record: { ...item.record, revision: next.revision, history: [...history, { ...next, history: undefined }], pendingRevision: undefined } }
         : buildRecordItem(item, next, { layer: base.layer ?? item.layer, ttlDays: base.ttlDays ?? item.ttlDays }, actor,
           { workspace: item.workspace }, { quote: base.quote ?? item.source.quote }, at)
       draft.items[index] = revised
@@ -1594,7 +1674,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   function pruneMetaFor(ids) {
     const current = currentState()
     const keep = new Set(ids)
-    for (const key of ['reinforcement', 'consolidation']) {
+    for (const key of ['reinforcement', 'consolidation', 'noteVisibility']) {
       const map = current.meta[key]
       if (map === null || typeof map !== 'object') continue
       for (const id of Object.keys(map)) {
@@ -1764,7 +1844,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     const active = settings()
     const pageSize = clampInt(options.limit, 1, active.retrieval.maxLimit, active.ui.pageSize)
     const offset = clampInt(options.offset, 0, Number.MAX_SAFE_INTEGER, 0)
-    const filtered = filterItems(current.items, options, active).filter((item) => !item.identityAmbiguous
+    const filtered = filterItems(current.items, options.scope ? { ...options, workspace: undefined } : options, active).filter((item) => !item.identityAmbiguous
       && noteAvailable(item, options.scope, itemMap))
     const sorted = sortItems(filtered, options.sort ?? 'updated')
     return {
@@ -1838,6 +1918,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       importance: note.importance,
       referenced: referenced.has(note.id),
       projectId: projectOf(note),
+      ...visibilityInfo(note),
       status: note.status,
       sourceKind: note.migration == null ? note.source?.kind : 'migration',
       ...(note.migration && { placement: note.migration.placement,
@@ -1873,10 +1954,13 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       && (item.record?.state === 'candidate' || item.record?.pendingRevision)
       && (keyword === '' || matchesQuery(item, keyword)
         || item.record.pendingRevision?.summary.toLowerCase().includes(keyword)))
-      .map((item) => ({ ...decorate(item), notebook: catalogNotebook(item),
+      .map((item) => ({ ...decorate(item), ...visibilityInfo(item), visibilityEditable: false, notebook: catalogNotebook(item),
         kind: item.record.kind, reviewType: 'record' }))
     return [...candidates, ...legacyReview({ keyword }, true).items
-      .map((entry) => ({ ...entry, id: entry.itemId, reviewType: 'legacy' }))]
+      .map((entry) => ({ ...entry, id: entry.itemId, reviewType: 'legacy',
+        ...(itemMap.has(entry.itemId) ? visibilityInfo(itemMap.get(entry.itemId)) : {
+          ownerProjectId: null, ownerKind: 'unconfirmed', visibility: 'inherit', version: null,
+        }), effectiveVisibility: 'restricted', visibilityEditable: false }))]
   }
 
   /**
@@ -1896,6 +1980,14 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       .map((item) => [item.id, item]))
     const started = Date.now()
     // 所有检索出口统一记账：搜索次数、慢查询、最近一次注入的命中情况。
+    // A query may be awaiting Go/semantic ranking when an admin revokes a grant.
+    // Never deliver hits (or counts) from the superseded eligibility snapshot.
+    const validateSearch = () => {
+      if (scope != null && (currentState() !== current || settings() !== active || [...eligible.values()].some(item =>
+        itemMap.get(item.id) !== item || !noteAvailable(item, scope, itemMap)))) {
+        throw recordError('REVISION_CONFLICT', '', '检索期间读取范围已变化，请重试', true)
+      }
+    }
     const finish = (payload) => {
       const tookMs = Date.now() - started
       current.meta.searches = (current.meta.searches ?? 0) + 1
@@ -1948,6 +2040,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         graphMinWeight: active.retrieval.graphMinWeight,
         allowedIds: [...eligible.keys()],
       })
+      validateSearch()
       if (result != null) {
       const hits = []
       for (const hit of result.hits ?? []) {
@@ -1989,6 +2082,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       tags: options.tags,
       status,
     })
+    validateSearch()
     // 命中即"被想起"：累计访问次数，供"记忆提升"使用。
     const hits = []
     for (const hit of result.items) {
@@ -2017,8 +2111,16 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
   }
 
   function decorateVisible(item, scope) {
-    const result = decorate(item)
+    const result = { ...decorate(item), ...visibilityInfo(item) }
     if (scope == null) return result
+    if (foreignProject(item, scope)) {
+      // Share the approved entry, never the owner's raw sources, audit history or pending revision.
+      result.source = { kind: item.source.kind }
+      if (result.record) {
+        const { history, pendingRevision, review, rationale, quote, sessionId, turnId, evidenceRefs, ...current } = result.record
+        result.record = current
+      }
+    }
     if (result.migration) {
       const { origins, aliasIds, ...migration } = result.migration
       const { quote, sessionId, turn, actor, role, rationale, ...source } = result.source
@@ -2057,6 +2159,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       throw createError('REVISION_CONFLICT', 'The entry changed. Refresh its current revision and select it again.')
     }
     const result = decorateVisible(item, scope)
+    if (foreignProject(item, scope)) {
+      if (options.historyRevision !== undefined) return undefined
+      return catalogNotebook(item) === 'pitfall' ? Object.assign(result, pitfallDetails(item)) : result
+    }
     if (item.record != null) {
       result.evidence = scope == null
         ? adminRecordEvidence(item.record.evidenceRefs)
@@ -2211,7 +2317,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       .filter((entry) => {
         if (options.scope == null) return true
         const item = itemMap.get(entry.change.itemId)
-        if (item === undefined || !noteAvailable(item, options.scope, itemMap)) return false
+        if (item === undefined || foreignProject(item, options.scope) || !noteAvailable(item, options.scope, itemMap)) return false
         return [entry.change.before, entry.change.after].filter(Boolean).every((snapshot) =>
           Object.hasOwn(snapshot, 'workspace') && snapshot.workspace === item.workspace)
       })
@@ -3483,7 +3589,8 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
         })
         shape = { ...shape, evidenceRefs }
         normalized.record = {
-          ...shape, scopeId: JSON.stringify(shape.scope === 'global' ? [profile, 'global'] : [profile, 'project', projectId]),
+          ...shape, ...(noteVisibility(normalized) === 'private' && { visibility: 'private' }),
+          scopeId: JSON.stringify(shape.scope === 'global' ? [profile, 'global'] : [profile, 'project', projectId]),
           profile, projectId, sessionId: null, turnId: null, parentItemId: normalized.record.parentItemId ?? null,
           state: 'candidate', authority: 'proposal', verification: 'unknown', revision: 1, actor: 'import', at: now,
           hash: recordHash(shape), history: [],
@@ -3555,6 +3662,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
       item.conflicts = [...new Set(item.conflicts.map(remap).filter(Boolean))]
       item.duplicateOf = remap(item.duplicateOf) ?? undefined
     }
+    if (mode === 'replace') delete current.meta.noteVisibility // old grants never attach to a replacement row of the same ID
     current.items = [...base, ...accepted]
     const removed = mode === 'replace' ? previous.items.filter(item => !available.has(item.id)).map(item => item.id) : []
     const proposed = mode === 'replace' && payload.settings ? normalizeSettings({ ...payload.settings, storage: active.storage }) : active
@@ -4972,6 +5080,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     status,
     listItems,
     notesIndex,
+    setNoteVisibility,
     legacyReview,
     memoryContext,
     memoryContextWithEvidence,
@@ -4983,6 +5092,10 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     searchItems,
     getItem,
     getItemWithEvidence,
+    // The private delegated reader has already checked the record and each
+    // source against its persisted project scope. Reopen the same host proof
+    // used by ordinary memory_get before returning a versioned fact.
+    recheckOrchestraEvidence: recheckEvidence,
     resolveRefs: async (value, context) => {
       const current = await ensureLoaded()
       const workspace = normalizeWorkspace(context?.workspace)
@@ -5205,6 +5318,7 @@ export async function createEngine({ store, getSettings, initialSettings, log, n
     replaceSettings: (next) => serializeRecordWrite(async () => {
       await ensureLoaded()
       currentState().settings = normalizeSettings(next)
+      routeTraces.clear(); lastCompletedTraces.clear()
       store.refreshPath?.()
       await persist()
       publishToolAvailability()
@@ -6089,11 +6203,17 @@ function normalizeNotebook(value) {
   return STORED_NOTEBOOK_IDS.includes(value) ? value : 'reference'
 }
 
-/** 项目空间标识：只做路径规范化，不去读磁盘；空值表示全局记忆。 */
+// Retain the path spelling so read-time hostScope can re-resolve symlinks.
+// Only Windows paths have case-insensitive identities and slash-compatible spelling.
 function normalizeWorkspace(value) {
   if (typeof value !== 'string') return null
-  const text = value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-  return text === '' ? null : truncate(text.toLowerCase(), 400)
+  const path = value.trim()
+  if (!path) return null
+  if (process.platform === 'win32' || /^(?:[a-z]:[\\/]|\\\\)/iu.test(path)) {
+    const windows = path.replaceAll('\\', '/').toLowerCase()
+    return /^[a-z]:\/+$/u.test(windows) ? windows.slice(0,3) : windows.replace(/\/+$/u, '') || '/'
+  }
+  return path.replace(/\/+$/u, '') || '/'
 }
 
 function normalizeQuestions(value) {

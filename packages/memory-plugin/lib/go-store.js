@@ -272,6 +272,12 @@ export function createGoStore(ctx, log, getSettings) {
         return request('/orchestra-memory/fence-inspect', scope)
       })
     },
+    // A delegated lookup cannot adopt a new baseline for the writer's next diff.
+    readOrchestraSnapshot(query) { return serialize(async () => {
+      await ensure()
+      if (query) return request('/orchestra-memory/facts', query)
+      return (await request('/snapshot', {})).state
+    }) },
     /** 桥接接口：engine 用 load/apply/search。 */
     load() { return serialize(async () => {
       await ensure()

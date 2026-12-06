@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] – 2026-12-06
+
+- Fixed Orchestra roles can read verified project facts from the originating profile. Every lookup checks the live attempt and the current source evidence.
+- SQLite and the companion service look up only eligible project records and recheck the selected IDs. Independent reads preserve the writer's revision.
+- Notebook visibility settings remain available in the panel and ordinary memory tools.
+
 ## [0.5.0] – 2026-12-02
 
 - Open an Endfield-style memory library with a live eight-layer chart, one search box for pasted IDs and keywords, and a drawer for prompt estimates and session receipts. The theme includes host-matched, light and dark appearances, keyboard navigation and reduced motion. Classic appearance is also available.

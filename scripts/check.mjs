@@ -69,6 +69,7 @@ run('结构化录入和证据测试', ['tests/records.test.mjs'])
 
 run('宿主会话增量观察测试', ['tests/capture-replay.test.mjs'])
 run('证据原文与产物复核测试', ['tests/evidence-recheck.test.mjs'])
+run('Orchestra 项目只读委派测试', ['--test', 'tests/orchestra-reader.test.mjs'])
 
 run('项目路由与遵循验证测试', ['tests/routing.test.mjs'])
 run('作用域摘要与用户意图测试', ['tests/scoped-digest.test.mjs'])

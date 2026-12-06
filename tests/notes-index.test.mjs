@@ -135,6 +135,13 @@ await test('memory_notes 工具能列清单并渲染文字', async () => {
     assert.ok(blocks[0].text.includes('巡检记录'), '渲染里要能看到标题')
     assert.ok(blocks[0].text.includes(dailyNote.id), '渲染里要能看到 id')
     assert.match(blocks[0].text, /可用的全文读取能力/u)
+    assert.match(blocks[0].text, /当前会话可见笔记/u)
+    const exec = { cwd: sandbox, sessionId: 'notes-index-fixture' }
+    const page = { sort: 'title', offset: 1, limit: 1 }
+    const second = { ...value, offset: 1, total: 2, totalNotes: 2 } // renderer fixture for page two
+    assert.match(def.output.render(page, second)[0].text, /显示第 2–2 条/u)
+    const end = { notebook: 'daily', offset: 1 }
+    assert.match(def.output.render(end, await def.execute(end, exec))[0].text, /命中 1 条；从偏移 1 开始没有更多条目/u)
   } finally {
     dispose()
   }

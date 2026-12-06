@@ -221,7 +221,7 @@ const { LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, Rev
 const legacyHint = { itemDigest: 'example-digest', sourceHint: { workspace: 'D:/suggested', sessionId: 'historic-session',
   seq: 17, verification: 'verified' }, auditHint: { at: '2026-11-20', itemVersion: 2 } }
 const recoveryHints = renderToString(React.createElement(LegacyReviewHints, { hint: legacyHint, lang: 'en' }))
-for (const text of ['Suggested workspace', 'D:/suggested', 'historic-session', 'Event sequence', 'Matched to the original message',
+for (const text of ['Suggested workspace', 'D:/suggested', 'historic-session', 'Event sequence', 'Quote matches the original message',
   '2026-11-20', 'example-digest']) assert.ok(recoveryHints.includes(text))
 const recordSchema = JSON.parse(readFileSync(join(REPO, 'packages', 'memory-plugin', 'lib', 'record.schema.json'), 'utf8'))
 const recoveryForm = renderToString(React.createElement(RecordForm, { api: () => {}, lang: 'en', schema: recordSchema, kind: 'asset',
@@ -289,7 +289,7 @@ const migratedNote = renderToString(React.createElement(NotebookDetails, {
       payload: { event: 'Previous review', opinion: 'Follow up in a week.' } } },
   lang: 'en', onOpen: noop,
 }))
-assert.ok(migratedNote.includes('Matched to a historical quote'))
+assert.ok(migratedNote.includes('Quote matches the original message'))
 assert.ok(!migratedNote.includes('Evidence verified'))
 assert.ok(migratedNote.includes('Original text'))
 render('MemorySettingsPage（直接调用）', React.createElement(MemorySettingsPage))

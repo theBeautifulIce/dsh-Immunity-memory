@@ -507,3 +507,59 @@ test('R08 agent read uses host scope only and leaves persisted memory unchanged'
   assert.deepEqual(after.meta, before.meta)
   assert.equal((await tools.get('memory_notes').execute({ workspace: b, projectId: 'project-b' }, exec('session-a', a))).total, 0)
 })
+
+test('notebook sharing is a revocable read policy, not a new project or evidence grant', async t => {
+  const payload = { problem: 'shared marker', cause: 'fixture', solution: 'retry', prevention: 'test' }
+  const data = (id, workspace, patch = {}) => {
+    const item = row(id, 'pitfall', payload, { workspace, summary: 'shared marker ' + id })
+    return { ...item, type: 'note', notebook: 'pitfall', source: { kind: 'user', quote: 'private-evidence' },
+      record: { ...item.record, history: [{ revision: 0, summary: 'private-history' }], ...patch } }
+  }
+  const { engine, scopeA, scopeB, a, b, exec } = await fixture(t, a => [
+    data('shareable', a), data('unverified', a, { verification: 'unknown' }), data('candidate', a, { state: 'candidate' }),
+    data('session-row', a, { scope: 'session', sessionId: 'session-a' }), row('home-row', 'project', {}, { workspace: a }),
+    standalone('legacy-row', a, 'legacy marker'),
+  ])
+  const rowOf = () => engine.notesIndex().items.find(item => item.id === 'shareable')
+  const set = (visibility, expected = rowOf()) => engine.setNoteVisibility({ id: expected.id, visibility,
+    expectedVersion: expected.version, expectedVisibility: expected.visibility })
+  const initial = engine.getSettings(); assert.equal(initial.enhancement.projectIsolation, true)
+  const first = rowOf(); assert.equal(first.ownerProjectId, 'project-a'); assert.equal(first.visibility, 'inherit')
+  assert.equal(engine.getItem('shareable', scopeB), undefined)
+  await set('shared'); await assert.rejects(set('private', first), { code: 'REVISION_CONFLICT' })
+  const remote = engine.getItem('shareable', scopeB); assert.equal(remote.id, 'shareable')
+  assert.doesNotMatch(JSON.stringify(remote), /private-evidence|private-history/)
+  assert.equal(engine.getItem('shareable', scopeB, { historyRevision: 0 }), undefined)
+  assert.ok(engine.getItem('shareable', scopeA).source.quote)
+  const query = () => engine.searchItems({ query: 'shared marker', scope: scopeB }); assert.ok((await query()).items.some(i => i.id === 'shareable'))
+  assert.ok(engine.notesIndex({ scope: scopeB }).items.some(i => i.id === 'shareable'))
+  const settings = engine.getSettings(); settings.enhancement.projectIsolation = false; await engine.replaceSettings(settings)
+  await set('inherit'); assert.ok(engine.getItem('shareable', scopeB))
+  for (const id of ['unverified', 'candidate', 'session-row', 'home-row', 'legacy-row']) assert.equal(engine.getItem(id, scopeB), undefined, id)
+  for (const scope of [hostScope(exec('child', b, { role: 'subagent', allowedProjectIds: ['project-b'] }), settings),
+    hostScope(exec('other', b, { profile: 'other' }), settings), hostScope({}, settings)]) assert.equal(engine.getItem('shareable', scope), undefined)
+  await assert.rejects(engine.updateItem('shareable', { content: 'new text' }, 'agent', { context: scopeB }))
+  await set('private'); await engine.reload(); assert.equal(rowOf().visibility, 'private')
+  assert.equal(engine.getItem('shareable', scopeB), undefined); assert.ok(!(await query()).items.some(i => i.id === 'shareable'))
+  assert.ok(engine.getItem('shareable', scopeA)); await set('inherit'); assert.ok(engine.getItem('shareable', scopeB))
+  await engine.replaceSettings(initial); assert.equal(engine.getItem('shareable', scopeB), undefined)
+})
+
+test('manager may explicitly share a confirmed legacy reference without certifying it or granting writes', async t => {
+  const { engine, scopeA, scopeB, a } = await fixture(t, () => [])
+  const item = await engine.createItem({ type: 'note', notebook: 'reference', workspace: a,
+    title: 'Reusable reference', content: 'legacy shared reference', quote: 'owner-only quote' }, 'user')
+  const settings = engine.getSettings(); settings.enhancement.projectIsolation = false; await engine.replaceSettings(settings)
+  const index = () => engine.notesIndex().items.find(i => i.id === item.id)
+  const set = visibility => engine.setNoteVisibility({ id: item.id, visibility, expectedVisibility: index().visibility, expectedVersion: index().version })
+  assert.equal(index().ownerKind, 'project'); assert.equal(index().visibilityEditable, true)
+  assert.equal(engine.getItem(item.id, scopeB), undefined); await set('shared'); await engine.reload()
+  assert.equal(engine.getItem(item.id, scopeB).content, 'legacy shared reference')
+  assert.doesNotMatch(JSON.stringify(engine.getItem(item.id, scopeB)), /owner-only quote/)
+  assert.equal(engine.notesIndex({ scope: scopeB }).items[0].id, item.id)
+  await assert.rejects(engine.updateItem(item.id, { content: 'hijack' }, 'user', { context: scopeB }), { code: 'SCOPE_MISMATCH' })
+  await assert.rejects(engine.deleteItems([item.id], 'agent', { context: scopeB }), { code: 'SCOPE_MISMATCH' })
+  await engine.updateItem(item.id, { content: 'new private draft' }, 'user', { context: scopeA })
+  assert.equal(engine.getItem(item.id, scopeB), undefined); assert.equal(index().effectiveVisibility, 'private')
+  await set('private'); await engine.reload(); assert.equal(index().visibility, 'private'); assert.equal(engine.getItem(item.id, scopeB), undefined)
+})

@@ -150,6 +150,11 @@ const MIGRATIONS = [
       }
     },
   },
+  { version: 4, description: '按项目和编号读取角色记忆', upgrade(database) {
+    database.exec(`CREATE INDEX IF NOT EXISTS orchestra_scope_memories ON memories(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.record.scopeId') END, id);
+CREATE INDEX IF NOT EXISTS orchestra_scope_events ON events(CASE WHEN json_valid(content) THEN json_extract(content, '$.itemDetails.record.scopeId') END, id);
+CREATE INDEX IF NOT EXISTS orchestra_scope_assets ON assets(CASE WHEN json_valid(data) THEN json_extract(data, '$.itemDetails.record.scopeId') END, id)`)
+  } },
 ]
 
 /** 解析数据库路径。 */
@@ -378,6 +383,18 @@ export function createSqliteStore(ctx, log, getSettings) {
         bytes: pageSize * pageCount,
         journalMode: db.prepare('PRAGMA journal_mode').get()?.journal_mode ?? 'unknown',
         vectors: vectorReady,
+      }
+    },
+    readOrchestraSnapshot(query) {
+      const db = ensure()
+      db.exec('BEGIN')
+      try {
+        const snapshot = query ? readRolePage(db, query) : readAll(db)
+        db.exec('COMMIT')
+        return snapshot ?? { items: [], settings: settingsOf() }
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
       }
     },
     read() {
@@ -619,6 +636,26 @@ export function createSqliteStore(ctx, log, getSettings) {
 
 function snapshotRevision(database) {
   return database.prepare('SELECT revision FROM snapshot_revision WHERE id = 1').get().revision
+}
+
+function readRolePage(db, { scopeId, ids, after = '' }) {
+  const keys = ids ?? db.prepare(`SELECT id FROM memories WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.record.scopeId') END = ? AND id > ? UNION SELECT id FROM events WHERE CASE WHEN json_valid(content) THEN json_extract(content, '$.itemDetails.record.scopeId') END = ? AND id > ? UNION SELECT id FROM assets WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.itemDetails.record.scopeId') END = ? AND id > ? ORDER BY id LIMIT 64`)
+    .all(scopeId, after, scopeId, after, scopeId, after).map(row => row.id)
+  const slots = keys.map(() => '?').join(',')
+  const items = keys.length ? [
+    ...db.prepare(`SELECT * FROM memories WHERE id IN (${slots})`).all(...keys).map(rowFromMemory),
+    ...db.prepare(`SELECT * FROM events WHERE id IN (${slots})`).all(...keys).map(rowFromEvent),
+    ...db.prepare(`SELECT * FROM assets WHERE id IN (${slots})`).all(...keys).map(rowFromAsset),
+  ] : []
+  const evidence = Object.create(null)
+  const lookup = db.prepare("SELECT json_extract(value, ?) AS source FROM config WHERE key = 'meta'")
+  for (const ref of new Set(items.flatMap(item => item.record?.evidenceRefs ?? []))) {
+    if (typeof ref !== 'string') continue
+    const value = lookup.get('$.records.evidence.' + JSON.stringify(ref))?.source
+    if (value) evidence[ref] = JSON.parse(value)
+  }
+  return { items, settings: readConfigValue(db, 'settings') ?? {}, meta: { records: { evidence } },
+    next: !ids && keys.length === 64 ? keys.at(-1) : null }
 }
 
 function readAll(database) {

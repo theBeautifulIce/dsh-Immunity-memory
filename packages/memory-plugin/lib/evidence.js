@@ -1,8 +1,24 @@
 import { sourceMessageFromEvent } from './capture.js'
 import { recordHash } from './records.js'
-import { canonicalWorkspace } from './read-scope.js'
+import { canonicalWorkspace, hostScope } from './read-scope.js'
 
-export async function recheckSessionEvidence(source, openHostSession) {
+function sameSessionWorkspace(source, cwd, settings) {
+  const actual = canonicalWorkspace(cwd)
+  const stored = canonicalWorkspace(source.workspace)
+  if (!actual || !stored) return actual === stored && source.projectId == null
+  // The original session header and the independently stored project identity
+  // must agree. A lowercase path on its own cannot recover a Linux identity.
+  const project = source.projectId
+  if (settings && project != null) {
+    const bound = hostScope({ workspace: actual, profile: source.profile, projectId: project }, settings)
+    if (!bound.authorized || bound.projectId !== project) return false
+  }
+  if (actual === stored) return true
+  if (process.platform === 'win32' || !actual.startsWith('/') || project == null || stored !== actual.toLowerCase()) return false
+  return settings != null || project === actual
+}
+
+export async function recheckSessionEvidence(source, openHostSession, settings) {
   const { seq, sessionId } = source
   if (!['user', 'assistant'].includes(source.role) || !Number.isSafeInteger(seq) || seq < 0 || !sessionId) {
     return { recheck: 'unavailable' }
@@ -14,7 +30,7 @@ export async function recheckSessionEvidence(source, openHostSession) {
     if (!handle) return { recheck: 'unavailable' }
     const { header } = handle
     if (handle.id !== sessionId || header?.id !== sessionId || (header.profile ?? 'default') !== source.profile
-      || canonicalWorkspace(header.cwd) !== canonicalWorkspace(source.workspace)
+      || !sameSessionWorkspace(source, header.cwd, settings)
       || seq < (handle.inheritedEventCount ?? 0)) return { recheck: 'unavailable' }
     const result = await handle.read(seq, 1, { signal })
     if (!Array.isArray(result?.events)) return { recheck: 'unavailable' }

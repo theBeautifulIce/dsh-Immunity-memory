@@ -3,7 +3,7 @@ import { hostScope } from './read-scope.js'
 const resident = new Set(['memory_search', 'memory_get', 'memory_notes', 'memory_context'])
 const discovery = 'memory_discover'
 
-export function toolSurface(service, engine) {
+export function toolSurface(service, engine, isIsolated) {
   const initial = engine.getSettings().tools ?? {}
   const progressive = initial.progressive === true
   const capable = ['resolve', 'view', 'get', 'executable'].every(key => typeof service[key] === 'function')
@@ -27,6 +27,7 @@ export function toolSurface(service, engine) {
     return entry.names
   }
   const available = (name, exec, settings) => {
+    if (isIsolated?.(exec?.agent)) return false
     if (!alive || settings.tools?.enabled === false) { leases = new WeakMap(); return false }
     if (!progressive || resident.has(name)) return true
     const agent = exec?.agent

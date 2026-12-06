@@ -197,7 +197,7 @@ export function routeContext(items, scope, settings, options = {}, resolveEviden
   const now = options.now ?? Date.now()
   const query = normalized(options.query)
   const byId = options.byId ?? new Map(items.map((item) => [item.id, item]))
-  const visible = items.filter((item) => item.record != null && noteAvailable(item, scope, byId, now)
+  const visible = items.filter((item) => item.record != null && noteAvailable(item, scope, byId, now, undefined, settings.enhancement?.projectIsolation)
     && layerEnabled(settings, item.layer) && item.duplicateOf == null && item.supersededBy == null)
   const usable = visible.filter((item) => isUsable(item, now))
   const rules = []

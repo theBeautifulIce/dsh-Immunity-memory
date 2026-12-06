@@ -44,6 +44,7 @@ export const API_METHODS = [
   'items.search',
   'items.get',
   'notes.index',
+  'notes.visibility.save',
   'notes.context',
   'notebooks.navigation.get',
   'notebooks.navigation.save',
@@ -227,6 +228,15 @@ function createMethods(engineOf, context = {}) {
     },
     'notes.index'(params) {
       return engine().notesIndex(params ?? {})
+    },
+    'notes.visibility.save'(params) {
+      const current = engine()
+      const { id, visibility, expectedVersion, expectedVisibility, storageIdentity } = params ?? {}
+      if (!storageIdentity || storageIdentity !== current.status().storage?.path) {
+        throw createError('REVISION_CONFLICT', '记忆库已切换，请刷新列表后重试。')
+      }
+      // The authenticated manager changes policy, never the item's owner or profile.
+      return current.setNoteVisibility({ id, visibility, expectedVersion, expectedVisibility })
     },
     'notebooks.navigation.get'(params) {
       return navigation.get(params)

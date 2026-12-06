@@ -87,7 +87,24 @@ export function hostScope(input = {}, settings = {}, { prompt = false } = {}) {
   })
 }
 
-export function isVisible(item, scope, resolveWorkspace = canonicalWorkspace) {
+// Sharing grants access to the current reusable entry, not the owner's project,
+// sessions, evidence or history. Unknown kinds stay project-local.
+const reusableKinds = new Set(['skill', 'pitfall', 'persona', 'event'])
+export function shareableNote(item, now = Date.now()) {
+  const r = item.record
+  return r?.scope === 'project' && stringValue(r.profile) !== null && stringValue(r.projectId) !== null
+    && reusableKinds.has(r.kind) && r.state === 'active' && r.verification === 'verified'
+    && !item.identityAmbiguous && !item.scopeUnassigned && !item.source?.scopeUnassigned && isUsable(item, now)
+}
+export function noteVisibility(item) {
+  const value = item.record?.visibility
+  return value == null || value === 'inherit' ? 'inherit' : value === 'shared' ? 'shared' : 'private'
+}
+export function sharedByPolicy(item, projectIsolation, now) {
+  const value = noteVisibility(item)
+  return shareableNote(item, now) && (value === 'shared' || (value === 'inherit' && projectIsolation === false))
+}
+export function isVisible(item, scope, resolveWorkspace = canonicalWorkspace, projectIsolation = true, now = Date.now()) {
   if (item.identityAmbiguous === true) return false
   if (scope == null) return true
   if (item.scopeUnassigned === true || item.source?.scopeUnassigned === true) return false
@@ -104,7 +121,9 @@ export function isVisible(item, scope, resolveWorkspace = canonicalWorkspace) {
       return scope.writeAuthorized === true && scope.sessionId != null && record.sessionId === scope.sessionId
         && (record.projectId ?? null) === (scope.projectId ?? null)
     }
-    if (!scope.authorized || record.projectId !== scope.projectId) return false
+    if (!scope.authorized) return false
+    if (record.projectId !== scope.projectId) return scope.projectId != null && ['user', 'agent'].includes(scope.role)
+      && sharedByPolicy(item, projectIsolation, now)
     if (record.scope === 'session') {
       return scope.sessionId != null && record.sessionId === scope.sessionId
         && (record.turnId == null || record.turnId === scope.turnId)
@@ -130,8 +149,8 @@ export function isUsable(item, now = Date.now()) {
     && (item.expiresAt == null || Date.parse(item.expiresAt) > now)
 }
 
-export function noteAvailable(item, scope, byId, now = Date.now(), resolveWorkspace = canonicalWorkspace) {
-  if (!isVisible(item, scope, resolveWorkspace)) return false
+export function noteAvailable(item, scope, byId, now = Date.now(), resolveWorkspace = canonicalWorkspace, projectIsolation = true) {
+  if (!isVisible(item, scope, resolveWorkspace, projectIsolation, now)) return false
   if (scope == null || item.record?.kind !== 'process') return true
   const parent = byId.get(item.record.parentItemId)
   return parent != null && isVisible(parent, scope, resolveWorkspace) && isUsable(parent, now)

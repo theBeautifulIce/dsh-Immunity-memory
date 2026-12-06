@@ -15,7 +15,7 @@
 import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, renameSync, statSync, unlinkSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 export const STORE_FILE = 'store.json'
 export const STORE_VERSION = 1
@@ -68,6 +68,7 @@ export function createStore(ctx, log, getSettings) {
   let path = resolveStorePath(ctx, settingsOf())
   let revision
   let hydratedItems
+  let roleIndex
 
   const store = {
     get path() {
@@ -98,6 +99,46 @@ export function createStore(ctx, log, getSettings) {
         return { engine: 'json', path, dir: dirname(path), exists: true, bytes: stat.size, modifiedAt: stat.mtime.toISOString() }
       } catch {
         return { engine: 'json', path, dir: dirname(path), exists: false, bytes: 0, modifiedAt: null }
+      }
+    },
+    readOrchestraSnapshot(query) {
+      try {
+        const bytes = readFileSync(path)
+        if (!query) return JSON.parse(bytes)
+        // JSON can be edited by an independent process. Compare the actual bytes
+        // before reusing its detached index, even if timestamps were preserved.
+        const digest = createHash('sha256').update(bytes).digest('hex')
+        if (roleIndex?.digest !== digest) {
+          const state = JSON.parse(bytes), byId = new Map(), byScope = new Map()
+          for (const item of state.items) {
+            const rows = byId.get(item.id) ?? []
+            rows.push(item); byId.set(item.id, rows)
+            if (typeof item.record?.scopeId !== 'string') continue
+            const ids = byScope.get(item.record.scopeId) ?? new Set()
+            ids.add(item.id); byScope.set(item.record.scopeId, ids)
+          }
+          roleIndex = { digest, byId, byScope: new Map([...byScope].map(([key, ids]) => [key, [...ids].sort()])),
+            settings: state.settings, evidence: state.meta?.records?.evidence ?? {} }
+        }
+        const ordered = roleIndex.byScope.get(query.scopeId) ?? []
+        let start = 0, end = ordered.length
+        if (!query.ids && query.after) {
+          while (start < end) {
+            const middle = Math.floor((start + end) / 2)
+            if (ordered[middle] <= query.after) start = middle + 1
+            else end = middle
+          }
+        }
+        const ids = query.ids ?? ordered.slice(start,start+64)
+        const items = ids.flatMap(id => roleIndex.byId.get(id) ?? [])
+        const evidence = Object.create(null)
+        for (const item of items) for (const ref of item.record?.evidenceRefs ?? []) {
+          if (Object.hasOwn(roleIndex.evidence,ref)) evidence[ref]=roleIndex.evidence[ref]
+        }
+        return {settings:roleIndex.settings,items,meta:{records:{evidence}},next:!query.ids && ids.length===64 ? ids.at(-1) : null}
+      } catch (error) {
+        if (error.code === 'ENOENT' && revision === null) return { items: [], settings: settingsOf() }
+        throw error
       }
     },
     /**

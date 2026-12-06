@@ -159,11 +159,14 @@ const notesOutput = {
   },
   render(args, value) {
     const items = value?.items ?? []
+    const offset = Math.max(0, Math.trunc(Number(args?.offset) || 0))
     if (items.length === 0) {
+      if (offset > 0 && value?.total > 0)
+        return text(`当前会话可见范围内命中 ${value.total} 条；从偏移 ${offset} 开始没有更多条目。`)
       const notebook = String(args?.notebook ?? '')
       return text(notebook === ''
-        ? '记事本里没有匹配的条目。'
-        : `记事本 ${notebook} 里没有匹配的条目。`)
+        ? '当前会话可见范围内没有匹配的条目。'
+        : `记事本 ${notebook} 在当前会话可见范围内没有匹配的条目。`)
     }
     const groups = (value?.groups ?? [])
       .map((group) => `${group.name ?? group.id}（${group.count} 条）`)
@@ -172,11 +175,12 @@ const notesOutput = {
       const mark = item.referenced === true ? '★ ' : ''
       const version = item.revision == null ? '' : ` · r${item.revision} · ${item.hash}`
       const triggers = item.triggers?.length ? `\n   适用：${item.triggers.join('、')}；排除：${item.excludes.join('、') || '—'}` : ''
-      return `${index + 1}. ${mark}${item.title}\n   ${clip(item.summary, 120)}\n   id: ${item.id} · ${item.kind ?? item.notebookName ?? item.notebook}${version}${triggers}`
+      const owner = item.ownerKind === 'general' ? '通用' : item.ownerProjectId ?? '未确认'
+      return `${offset + index + 1}. ${mark}${item.title}\n   ${clip(item.summary, 120)}\n   id: ${item.id} · ${item.kind ?? item.notebookName ?? item.notebook}${version} · 归属：${owner} · 有效范围：${item.effectiveVisibility ?? '未确认'}${triggers}`
     })
     return text([
-      `记事本共 ${value?.totalNotes ?? 0} 条；分类：${groups === '' ? '（无）' : groups}`,
-      `命中 ${value?.total ?? items.length} 条，显示前 ${items.length} 条：`,
+      `当前会话可见笔记 ${value?.totalNotes ?? 0} 条（不是管理面板的全库总数）；分类：${groups === '' ? '（无）' : groups}`,
+      `当前范围命中 ${value?.total ?? items.length} 条，显示第 ${offset + 1}–${offset + items.length} 条：`,
       ...lines,
       '',
       '★ 是被索引条目引用的细节。此清单提供条目 ID，供可用的全文读取能力使用。',
@@ -464,8 +468,8 @@ const captureOutput = {
  * 注册全部工具，返回释放函数。
  * ctx.tools.register(definition, options) 的 definition 必须带 output。
  */
-export function registerTools(ctx, engine, log) {
-  const surface = toolSurface(ctx.tools, engine)
+export function registerTools(ctx, engine, log, isIsolated) {
+  const surface = toolSurface(ctx.tools, engine, isIsolated)
   const disposers = []
   const register = (definition) => {
     try {
@@ -630,7 +634,7 @@ export function registerTools(ctx, engine, log) {
 
   register({
     name: 'memory_notes',
-    description: 'List accessible notebook entries by category or keyword when a relevant detail is needed. This index provides entry IDs for any available reader of full notebook entries.',
+    description: 'List notes visible to this session, not the whole library. totalNotes counts visible notes; total counts filtered matches; items contains one page. Keep filters and sort unchanged; advance offset by items.length. Read each ID with memory_get before merging, moving or reporting a full review.',
     parameters: {
       type: 'object',
       properties: {

@@ -277,7 +277,7 @@ export function promptBudget(settings) {
 /** 出厂默认设置。 */
 export const DEFAULT_SETTINGS = {
   enabled: true,
-  enhancement: { mode: 'legacy', projectBindings: [], ruleVerifiers: [] },
+  enhancement: { mode: 'legacy', projectIsolation: true, projectBindings: [], ruleVerifiers: [] },
   ui: {
     language: 'auto',
     appearance: 'endfield-auto',
@@ -436,13 +436,18 @@ export const SETTINGS_SCHEMA = [
     id: 'enhancement',
     title: { zh: '按项目使用记忆', en: 'Project memory' },
     fields: [{
+      path: 'enhancement.projectIsolation', type: 'boolean',
+      label: { zh: '默认隔离不同项目的记事', en: 'Isolate project notes by default' },
+      hint: { zh: '关闭后，同一 profile 的已核实通用条目可以跨项目读取。逐条设为私有的条目仍仅在所属项目可见。', en: 'When off, verified reusable entries may be read across projects within one profile. Explicitly private entries stay in their owner project.' },
+    }, {
       path: 'enhancement.mode',
       type: 'select',
-      label: { zh: '记忆路由模式', en: 'Memory routing mode' },
+      label: { zh: '对话如何选用和录入记忆', en: 'How chats select and record memories' },
+      hint: { zh: '三种方式都遵守读取范围。「后台比较」不会改变助手收到的内容；「按项目选取」会启用严格录入校验。要调整哪些项目可以读取笔记，请使用项目隔离开关或笔记的共享设置。', en: 'All modes respect read access. Background comparison keeps the standard prompt. Project-aware selection also enables strict write validation. Use project isolation or note sharing to change who can read a note.' },
       options: [
-        { value: 'legacy', label: { zh: '旧版', en: 'Legacy' } },
-        { value: 'shadow', label: { zh: '影子对照', en: 'Shadow' } },
-        { value: 'scoped', label: { zh: '项目路由与严格录入', en: 'Scoped routing and strict writes' } },
+        { value: 'legacy', label: { zh: '使用常规记忆摘要', en: 'Use the standard memory summary' } },
+        { value: 'shadow', label: { zh: '使用常规摘要，后台比较按项目选取的结果', en: 'Use the standard summary and compare project-aware selection in the background' } },
+        { value: 'scoped', label: { zh: '按项目选取记忆，严格校验录入', en: 'Use project-aware selection and validate writes strictly' } },
       ],
     }],
   },

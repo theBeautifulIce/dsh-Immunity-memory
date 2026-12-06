@@ -81,13 +81,13 @@ window.__ModuleLoader__.load({
       let endpoint = null
       return async function call(method, params) {
         const body = { method, params: params ?? {} }
-        const recoveryWrite = ['data.import.confirm', 'backups.restore', 'backups.create'].includes(method)
+        const singleAttemptWrite = ['data.import.confirm', 'backups.restore', 'backups.create', 'notes.visibility.save'].includes(method)
         if (endpoint !== null) {
           try {
             return await postJson(endpoint, body)
           } catch (error) {
             // 只有"连不上"才允许换地址重试，避免写操作被执行两次。
-            if (error instanceof TypeError && !recoveryWrite) {
+            if (error instanceof TypeError && !singleAttemptWrite) {
               endpoint = null
             } else {
               throw error
@@ -102,7 +102,7 @@ window.__ModuleLoader__.load({
             return value
           } catch (error) {
             lastError = error
-            if (recoveryWrite) throw error
+            if (singleAttemptWrite) throw error
             if (typeof error.status === 'number' && error.status < 500) {
               // 服务器明确报错（400/403/404），换地址也没用，直接抛出。
               throw error
@@ -1069,7 +1069,7 @@ window.__ModuleLoader__.load({
 
     const RECORD_LABELS = {
       rule: ['规则', 'Rule'], preference: ['偏好', 'Preference'], fact: ['事实', 'Fact'],
-      decision: ['决定', 'Decision'], todo: ['待办', 'To-do'], project: ['项目首页', 'Project'],
+      decision: ['决定', 'Decision'], todo: ['待办', 'To-do'], project: ['项目概况', 'Project overview'],
       process: ['过程笔记', 'Process note'], skill: ['技能', 'Skill'], asset: ['资产', 'Asset'],
       persona: ['角色画像', 'Person profile'], event: ['事件观点', 'Event and perspective'],
       pitfall: ['踩坑笔记', 'Pitfall'], problem: ['现象或报错', 'Symptom or error'],
@@ -1107,7 +1107,7 @@ window.__ModuleLoader__.load({
         src?.sessionId ? [txt('会话', 'Session'), src.sessionId] : null,
         src?.seq != null ? [txt('事件序号', 'Event sequence'), src.seq] : null,
         src?.verification ? [txt('原话核验', 'Quote verification'), src.verification === 'verified'
-          ? txt('历史原话已匹配', 'Matched to the original message') : txt('待核', 'Pending verification')] : null,
+          ? txt('引文与原消息一致', 'Quote matches the original message') : txt('引文尚未与原消息核对', 'Quote not yet verified against the original message')] : null,
         !compact && audit?.at ? [txt('历史审计', 'Audit history'),
           [audit.at, audit.itemVersion == null ? null : `r${audit.itemVersion}`].filter(Boolean).join(' · ')] : null,
         !compact && hint?.itemDigest ? [txt('原记录摘要值', 'Source record digest'), hint.itemDigest] : null,
@@ -1244,7 +1244,7 @@ window.__ModuleLoader__.load({
     }
 
     const NOTEBOOK_STATUS = {
-      active: ['可用', 'Available'], candidate: ['待审核', 'Pending approval'], needsReview: ['待整理', 'Needs review'],
+      active: ['使用中', 'Active'], candidate: ['待审核', 'Pending approval'], needsReview: ['待整理', 'Needs review'],
       blocked: ['标识冲突', 'ID conflict'], rejected: ['已驳回', 'Rejected'], revoked: ['已撤回', 'Revoked'],
       conflicted: ['有冲突', 'Conflicted'],
       archived: ['已归档', 'Archived'], expired: ['已过期', 'Expired'], verified: ['证据已核验', 'Evidence verified'],
@@ -1253,8 +1253,8 @@ window.__ModuleLoader__.load({
       evidence: ['有证据支持', 'Evidence supported'], user: ['用户', 'User'], agent: ['智能体', 'Agent'],
       tool: ['工具', 'Tool'], artifact: ['产物', 'Artifact'],
       system: ['系统', 'System'], import: ['导入', 'Imported'], legacy: ['历史记录', 'Historical record'],
-      migration: ['历史迁移', 'Migrated'], originalQuote: ['历史原话已匹配', 'Matched to a historical quote'],
-      unverifiedQuote: ['历史原话待核验', 'Historical quote unverified'],
+      migration: ['旧版记录迁入', 'Migrated from an older record'], originalQuote: ['引文与原消息一致', 'Quote matches the original message'],
+      unverifiedQuote: ['引文尚未与原消息核对', 'Quote not yet verified against the original message'],
       project: ['缺少项目归属', 'Project missing'], location: ['缺少资料位置', 'Location missing'],
       collision: ['记录标识重复', 'Duplicate record IDs'],
     }
@@ -1337,7 +1337,7 @@ window.__ModuleLoader__.load({
             h('blockquote', { className: 'mp-note-content' }, quote)) : null,
           item.migration?.origins?.length ? h('ul', null, item.migration.origins.map((origin, index) => h('li', { key: index },
             [origin.id, origin.sessionId, origin.seq != null ? txt(`事件 ${origin.seq}`, `Event ${origin.seq}`) : null,
-              origin.verification === 'verified' ? txt('历史原话已匹配', 'Matched to a historical quote') : txt('历史原话待核验', 'Historical quote unverified')]
+              origin.verification === 'verified' ? txt('引文与原消息一致', 'Quote matches the original message') : txt('引文尚未与原消息核对', 'Quote not yet verified against the original message')]
               .filter(Boolean).join(' · ')))) : null,
           evidence?.evidence?.length ? h('ul', null, evidence.evidence.map((entry) => h('li', { key: entry.ref },
             h('span', { className: 'mp-sub' }, [NOTEBOOK_STATUS[entry.role]?.[lang === 'zh' ? 0 : 1],
@@ -1362,7 +1362,64 @@ window.__ModuleLoader__.load({
         h(LegacyReviewHints, { hint: item, lang, compact }))
     }
 
-    function NotebookList({ api, lang, view, parentId, version, onOpen, action, selected, onSelect, visible = true }) {
+    function NoteVisibility({ item, api, lang, storageIdentity, onRefresh, notify }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [draft, setDraft] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const labels = { inherit: txt('跟随项目隔离开关', 'Use the project isolation setting'),
+        shared: txt('允许其他项目读取', 'Allow other projects to read'), private: txt('始终仅所属项目可读', 'Always limit reading to the owner project') }
+      const effective = { shared: txt('同一配置下的项目', 'Across projects in this profile'),
+        private: txt('仅所属项目', 'Owner project only'), session: txt('仅创建这条笔记的会话', 'Original session only'),
+        restricted: txt('受限', 'Restricted') }
+      const owner = item.ownerProjectId || (item.ownerKind === 'general' ? txt('通用', 'General') : txt('未确认', 'Unconfirmed'))
+      const value = draft ?? item.visibility
+      const changed = value !== item.visibility
+      const editable = item.visibilityEditable === true && storageIdentity && Object.hasOwn(labels, item.visibility)
+        && Number.isSafeInteger(item.version)
+      const kind = item.record?.kind ?? item.kind ?? item.migration?.kind
+      const reason = item.visibilityEditable === true ? txt('请刷新列表后再调整。', 'Refresh the list before editing.')
+        : item.status === 'archived' ? txt('已归档的记录不支持调整共享范围。', 'Archived entries do not support sharing changes.')
+        : kind === 'project' ? txt('项目概况记录本项目的目标和进展，仅供所属项目读取。', 'Project overviews describe their own project and stay within it.')
+        : item.ownerKind === 'unconfirmed' ? txt('项目归属未确认，暂不开放共享设置。', 'Sharing settings are unavailable until ownership is confirmed.')
+        : item.effectiveVisibility === 'session' ? txt('会话记录仅供原会话读取。', 'Session entries stay within their original session.')
+        : txt('此条目的共享范围由记忆插件管理。', 'The plugin manages sharing for this entry.')
+      async function save() {
+        if (!editable || !changed || busy) return
+        setBusy(true)
+        setError('')
+        try {
+          await api('notes.visibility.save', { storageIdentity, id: item.id ?? item.itemId, visibility: value,
+            expectedVersion: item.version, expectedVisibility: item.visibility })
+          setDraft(null)
+          await onRefresh()
+        } catch (err) {
+          if (err.code === 'REVISION_CONFLICT') {
+            setDraft(null)
+            notify?.(err.message, 'error')
+            await onRefresh()
+          } else setError(err.message)
+        } finally { setBusy(false) }
+      }
+      return h('div', { className: 'mp-panel' },
+        h('div', { className: 'mp-sub' }, txt(`所属项目：${owner}`, `Owner: ${owner}`)),
+        h('div', { className: 'mp-sub' }, txt('读取范围：', 'Effective scope: ') + (effective[item.effectiveVisibility] ?? txt('未确认', 'Unconfirmed'))),
+        editable ? h('div', { className: 'mp-toolbar' },
+          h('label', null, txt('共享设置：', 'Visibility: '), h('select', { className: 'mp-select', value, disabled: busy,
+            'aria-label': txt(`设置 ${item.title} 的可见性`, `Visibility for ${item.title}`),
+            onChange: event => { setDraft(event.target.value); setError('') } },
+          Object.entries(labels).map(([mode, label]) => h('option', { key: mode, value: mode }, label)))),
+          changed ? h('button', { className: 'mp-btn', type: 'button', disabled: busy, onClick: save }, txt('保存共享设置', 'Save visibility')) : null) : h('div', { className: 'mp-sub' }, txt('共享设置（只读）：', 'Sharing (read-only): ') + reason),
+        changed && value === 'shared' ? h('p', { role: 'status', className: 'mp-hint' }, txt(
+          '保存后，本配置内的其他项目可检索并读取这条记事；归属不变。',
+          'After saving, other projects in this profile can find and read this note. Its owner stays the same.')) : null,
+        changed && value === 'inherit' ? h('p', { role: 'status', className: 'mp-hint' }, txt(
+          '继承后，可见范围随项目隔离开关变化；关闭隔离时可能跨项目可读。',
+          'Inherited visibility follows project isolation. Turning isolation off can make this note readable across projects.')) : null,
+        error ? h('p', { role: 'alert' }, error) : null)
+    }
+
+    function NotebookList({ api, lang, view, parentId, version, onOpen, action, selected, onSelect, visible = true, storageIdentity, onRefresh, notify }) {
       const txt = (zh, en) => lang === 'zh' ? zh : en
       const [keyword, setKeyword] = useState('')
       const [offset, setOffset] = useState(0)
@@ -1413,7 +1470,7 @@ window.__ModuleLoader__.load({
                   event.target.checked) }) : null,
               canOpen ? h('button', { type: 'button', className: 'mp-note-link', onClick: () => onOpen(id, item) }, title) : h('strong', null, title)),
             h(NotebookMetadata, { item, record, lang }),
-            item.projectId ? h('div', { className: 'mp-sub' }, item.projectId) : null,
+            h(NoteVisibility, { key: `${id}:${item.version}:${item.visibility}`, item, api, lang, storageIdentity, onRefresh, notify }),
             view === 'review' ? h(NotebookReviewNeeds, { item, lang, compact: true }) : null)
         })) : null,
         total > size ? h('div', { className: 'mp-toolbar' },
@@ -1636,6 +1693,10 @@ window.__ModuleLoader__.load({
         setVersion((previous) => previous + 1)
         void onChanged()
       }
+      function refreshVisibility() {
+        setVersion(previous => previous + 1)
+        return onChanged()
+      }
       async function review(action) {
         setBusy(true)
         try {
@@ -1684,7 +1745,7 @@ window.__ModuleLoader__.load({
           }, entry.name[lang] ?? entry.name.en))),
         h(ReviewBatchPanel, { key: storageIdentity, storageIdentity, active: view === 'review', api, lang, selected,
           onSelect: selectCandidate, onClear: () => setSelected([]), onCompleted: batchCompleted }),
-        h(NotebookList, { key: view, api, lang, view, version, onOpen: open, visible: id == null && form == null,
+        h(NotebookList, { key: view, api, lang, view, version, storageIdentity, onRefresh: refreshVisibility, notify, onOpen: open, visible: id == null && form == null,
           selected, onSelect: view === 'review' ? selectCandidate : undefined,
           action: view === 'review' ? null : view === 'reference'
             ? button(txt('新建参考笔记', 'New reference note'), () => startForm({ mode: 'reference' }))
@@ -1721,7 +1782,7 @@ window.__ModuleLoader__.load({
         form?.mode === 'pitfall' ? h(PitfallForm, { item: form.source, api, lang, notify, onClose: () => setForm(null), onSaved: saved }) : null,
         home && !form ? h('div', { className: 'mp-card mp-panel' },
           h('div', { className: 'mp-card-title' }, txt('项目记录', 'Project entries')),
-          h(NotebookList, { key: home.id, api, lang, view: 'project', parentId: home.id, version, onOpen: open,
+          h(NotebookList, { key: home.id, api, lang, view: 'project', parentId: home.id, version, storageIdentity, onRefresh: refreshVisibility, notify, onOpen: open,
             action: record?.kind === 'project' ? button(txt('添加过程笔记', 'Add process note'), () => create('process', home),
               schema == null || home.status !== 'active' || record.payload?.status === 'archived') : null })) : null)
     }
@@ -4018,7 +4079,7 @@ window.__ModuleLoader__.load({
         LibraryHeader, MemorySettingsPage, MemoryPage, MemoryPanelIcon, ItemBrowser, ItemEditor, ItemRelations, SettingsPanel,
         MaintenancePanel, FieldControl, StatusChip, createApi, apiCandidates, PANEL_ID,
         InjectionCard, TemplateLayerEditor, UsagePanel, AuditPanel, ConsolidationPanel, LayerBadge, PitfallForm, DiffPanel, DiffView,
-        LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, ReviewBatchPanel,
+        LegacyReviewHints, RecordForm, StructuredNotebooks, NotebookDetails, ReviewBatchPanel, NoteVisibility,
       },
     }
   },
