@@ -54,7 +54,7 @@ window.__ModuleLoader__.load({
         method: 'POST',
         credentials: 'same-origin',
         keepalive: body.method === 'notebooks.navigation.save',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...(body.method === 'plugin.update' && { 'x-dsh-memory-update': '1' }) },
         body: JSON.stringify(body),
       })
       const text = await response.text()
@@ -81,7 +81,7 @@ window.__ModuleLoader__.load({
       let endpoint = null
       return async function call(method, params) {
         const body = { method, params: params ?? {} }
-        const singleAttemptWrite = ['data.import.confirm', 'backups.restore', 'backups.create', 'notes.visibility.save'].includes(method)
+        const singleAttemptWrite = ['data.import.confirm', 'backups.restore', 'backups.create', 'notes.visibility.save', 'plugin.update'].includes(method)
         if (endpoint !== null) {
           try {
             return await postJson(endpoint, body)
@@ -3365,6 +3365,101 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------ 设置页 ----
 
+    function PluginUpdates({ api, lang }) {
+      const txt = (zh, en) => lang === 'zh' ? zh : en
+      const [view, setView] = useState(null)
+      const [saving, setSaving] = useState(false)
+      const [error, setError] = useState(false)
+      const sequence = useRef(0)
+      const sending = useRef(false)
+      const refresh = useCallback(async (params = { action: 'status' }) => {
+        if (sending.current) return
+        const write = params.action !== 'status'
+        const id = ++sequence.current
+        if (write) {
+          sending.current = true
+          setSaving(true)
+        }
+        try {
+          const result = await api('plugin.update', params)
+          if (sequence.current === id) {
+            setView(result)
+            setError(false)
+          }
+        } catch {
+          if (sequence.current === id) setError(true)
+        } finally {
+          if (write) {
+            sending.current = false
+            setSaving(false)
+          }
+        }
+      }, [api])
+      useEffect(() => {
+        void refresh()
+        return () => { sequence.current++ }
+      }, [refresh])
+      const busy = ['checking','downloading','verifying','installing'].includes(view?.phase)
+      const ready = ['ready','uncertain'].includes(view?.phase)
+      useEffect(() => {
+        if (!view || !view.supported || error || saving) return
+        const timer = setTimeout(() => void refresh(), busy ? 900 : (ready ? 4000 : 30000))
+        return () => clearTimeout(timer)
+      }, [refresh, view, busy, ready, error, saving])
+      const target = view?.latest
+      const available = view?.available && !ready && !busy && !error && view.supported && view.phase === 'idle'
+      const messages = {
+        checking: txt('正在检查 GitHub 正式版…', 'Checking GitHub releases…'),
+        downloading: txt('正在下载并核对 SHA-256…', 'Downloading and checking SHA-256…'),
+        verifying: txt('正在核对插件包和当前安装…', 'Verifying package and installation…'),
+        ready: txt('新版已准备好。请从「应用」正常退出 DSH，留出时间完成备份和安装。', 'Ready. Quit DSH from the app menu and allow time for backup and installation.'),
+        installing: txt('正在安装，请稍后再打开 DSH。', 'Installing. Wait before reopening DSH.'),
+        installed: txt('上次安装已完成。', 'Installation complete.'),
+        failed: txt('上次更新未完成。请检查更新后重试。', 'The last update failed. Check for updates to retry.'),
+        damaged: txt('更新记录无法读取，已停止自动更新。请先核对本机的更新记录。', 'Update state is unreadable. Automatic updates have stopped.'),
+        uncertain: txt('暂时无法读取进度，安装安排已保留。', 'Progress unavailable. Your scheduled update is still recorded.'),
+        changed: txt('发布包已变化，请重新检查并确认。', 'The release changed. Check again before confirming.'),
+        checkFailed: txt('暂时无法获取正式版，请检查网络后重试。', 'Could not check for releases. Check your connection and try again.'),
+        downloadFailed: txt('下载或校验未完成，请重新检查更新。', 'Download or verification failed. Check for updates again.'),
+      }
+      let status = messages[view?.phase]
+      if (!status && !view) status = txt('正在读取本机版本…', 'Reading installed version…')
+      else if (!status && !view.supported) status = txt('当前安装方式不支持在线更新，可从发布页下载插件包。', 'Use the release package for this installation.')
+      else if (!status && !target) status = txt('仅接收 GitHub 正式版。', 'Stable GitHub releases only.')
+      else if (!status) status = view.available ? txt('发现新版 ', 'Available ') + 'v' + target.version
+        : txt('当前没有更高的正式版。', 'No newer stable release.')
+      const button = (label, onClick, primary = false) => h('button', {
+        type: 'button', className: 'mp-btn' + (primary ? ' is-primary' : ''), disabled: saving, onClick,
+      }, label)
+      return h('section', { className: 'mp-card mp-updates', 'aria-label': txt('插件更新', 'Plugin updates') },
+        h('div', { className: 'mp-toolbar', style: { justifyContent: 'space-between' } },
+          h('div', { className: 'mp-toolbar' },
+            h('strong', { className: 'mp-card-title' }, txt('插件更新', 'Plugin updates')),
+            view && h('span', { className: 'mp-chip' }, 'v' + view.current)),
+          h('div', { className: 'mp-toolbar' },
+            h('a', { href: 'https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/latest',
+              target: '_blank', rel: 'noopener noreferrer', className: 'mp-sub' }, txt('发布说明 ↗', 'Release notes ↗')),
+            error ? button(txt('刷新状态', 'Refresh status'), () => void refresh())
+              : view?.supported && !busy && !ready && button(txt('检查更新', 'Check for updates'), () => void refresh({ action: 'check' })))),
+        h('div', { className: 'mp-toolbar', style: { justifyContent: 'space-between' } },
+          h('div', { className: 'mp-sub', role: error ? 'alert' : 'status', style: { flex: '1 1 190px' } },
+            error ? txt('无法确认更新状态，请刷新后核对。', 'Unable to confirm update status. Refresh to check.')
+              : ((ready || (busy && view.phase !== 'checking')) && target ? 'v' + target.version + ' · ' : '') + status,
+            view?.checkedAt && !busy && !ready && !error && h('div', { className: 'mp-hint' },
+              txt('上次检查 ', 'Last checked ') + new Date(view.checkedAt).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en'))),
+          available && button(txt('下载 v', 'Download v') + target.version + txt('，退出后安装', ' and install on exit'),
+            () => void refresh({ action: 'schedule', version: target.version, sha256: target.sha256 }), true),
+          ready && !error && button(txt('取消本次更新', 'Cancel update'), () => void refresh({ action: 'cancel', ticket: view.ticket }))),
+        view?.supported && h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l2,rgba(125,125,125,.24))', paddingTop: 10 } },
+          h('label', { className: 'mp-switch' },
+            h('input', { type: 'checkbox', role: 'switch', checked: view.automatic,
+              disabled: error || saving || view.phase === 'installing' || (!view.automatic && (busy || ready)),
+              onChange: e => void refresh({ action: 'automatic', enabled: e.target.checked }) }),
+            txt('自动更新正式版', 'Automatically update to stable releases')),
+          h('div', { className: 'mp-hint', style: { marginTop: 6 } },
+            txt('仅本机生效。开启后每天检查，退出 DSH 后先备份再安装，不会自动重启。', 'For this device only. Checks daily, backs up and installs after you quit. No automatic restart.'))))
+    }
+
     function SettingsPanel({ api, lang, boot, notify, onSaved }) {
       const txt = (zh, en) => (lang === 'zh' ? zh : en)
       const [draft, setDraft] = useState(() => cloneJson(boot.settings))
@@ -3419,11 +3514,12 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'mp-panel' },
         h('div', { className: 'mp-toolbar', style: { justifyContent: 'space-between' } },
-          h('div', { className: 'mp-sub' }, txt('所有设置保存在记忆库文件里，随数据一起备份。', 'All settings live in the memory store file and are backed up with it.')),
+          h('div', { className: 'mp-sub' }, txt('记忆设置随记忆库备份。插件更新偏好只保存在本机。', 'Library settings are backed up with your data. Update preferences stay on this device.')),
           h('div', { className: 'mp-toolbar' },
             h('button', { type: 'button', className: 'mp-btn', onClick: reset }, txt('恢复默认', 'Reset defaults')),
             h('button', { type: 'button', className: 'mp-btn is-primary', disabled: saving, onClick: save },
               saving ? txt('保存中…', 'Saving…') : txt('保存设置', 'Save settings')))),
+        h(PluginUpdates, { api, lang }),
         h('details', null,
           h('summary', null, txt('项目绑定与规则验证器', 'Project bindings and rule verifiers')),
           h('label', { className: 'mp-field' },

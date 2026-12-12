@@ -538,7 +538,7 @@ export function mountApi(webServer, engineAccessor, log, options = {}) {
     kind: 'prefix',
     path: basePath,
     handler: (req, res) => {
-      handleRequest(req, res, methods, log, basePath, options.authorize).catch((error) => {
+      handleRequest(req, res, methods, log, basePath, options.authorize, options.updates).catch((error) => {
         log('warn', `接口异常：${message(error)}`)
         sendJson(res, 500, { ok: false, error: { code: 'internal', message: message(error) } })
       })
@@ -546,7 +546,7 @@ export function mountApi(webServer, engineAccessor, log, options = {}) {
   })
 }
 
-async function handleRequest(req, res, methods, log, basePath, authorize) {
+async function handleRequest(req, res, methods, log, basePath, authorize, updates) {
   if (!isTrustedRequest(req)) {
     sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '请求来源不受信任' } })
     return
@@ -574,6 +574,25 @@ async function handleRequest(req, res, methods, log, basePath, authorize) {
   if (method === '') {
     sendJson(res, 200, { ok: true, value: { ok: true, methods: API_METHODS } })
     return
+  }
+  if (method === 'plugin.update') {
+    // Only the authenticated local Desktop settings panel can schedule an install.
+    // Do not route this through tools, compatibility paths or the generic methods table.
+    if (basePath !== API_PATH || req.url !== API_PATH || req.method !== 'POST' || body.method !== method
+      || req.headers['x-dsh-memory-update'] !== '1' || !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')
+      || !/^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host)
+      || !['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)
+      || req.headers.forwarded || req.headers['x-forwarded-for'] || req.aborted
+      || Object.keys(body).some(k => k !== 'method' && k !== 'params')) {
+      return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '请在本机 DSH 的记忆设置中操作。' } })
+    }
+    try {
+      const service = updates?.()
+      if (!service || await authorize(req) !== undefined || req.aborted || updates() !== service) throw Error('unavailable')
+      return sendJson(res, 200, { ok: true, value: service.action(body.params) })
+    } catch {
+      return sendJson(res, 409, { ok: false, error: { code: 'update_unavailable', message: '更新操作未完成，请刷新后核对当前状态。' } })
+    }
   }
   const handler = methods[method]
   if (!Object.hasOwn(methods, method) || handler === undefined) {

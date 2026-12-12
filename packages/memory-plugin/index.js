@@ -19,6 +19,8 @@ import { createStorage } from './lib/storage.js'
 import { createEngine } from './lib/engine.js'
 import { createNativeCore } from './lib/native.js'
 import { API_PATH, LEGACY_API_PATH, mountApi, setTrustedHosts } from './lib/api.js'
+import { createUpdates } from './lib/update/controller.js'
+import { desktopInstaller, version as pluginVersion } from './lib/update/desktop.js'
 import { registerTools } from './lib/tools.js'
 import { createAuditHook } from './lib/audit.js'
 import { createFileLogger } from './lib/log-file.js'
@@ -385,7 +387,9 @@ export async function apply(ctx, config) {
 const API_HOLDER_KEY = '__dshMemoryPluginApi'
 
 function attachApi(ctx, engine, store, debug) {
-  const profileDirectory = ctx.get('profileContext')?.dir
+  const profile = ctx.get('profileContext')
+  const profileDirectory = profile?.dir
+  let updates
   const attach = (via, connectionCtx) => {
     debug(`attach(${via}): start`)
     const webServer = ctx.get('webServer')
@@ -421,6 +425,25 @@ function attachApi(ctx, engine, store, debug) {
       }
     }
 
+    // Keep the update preference outside the importable memory database. A reused route
+    // resolves the live service, never a previous plugin's authority or timer.
+    if (connectionCtx && !updates) {
+      ctx.effect(() => {
+        const stop = new AbortController()
+        const live = createUpdates({
+          current: pluginVersion, installer: desktopInstaller(profile, store.dir), signal: stop.signal,
+          authorized: () => holder.engine === engine && holder.updates === live &&
+            (webServer.host === undefined || /^(?:localhost|127\.0\.0\.1|::1|\[::1\])$/i.test(webServer.host)),
+        })
+        updates = holder.updates = live
+        return () => {
+          stop.abort()
+          if (holder.updates === live) holder.updates = undefined
+          updates = undefined
+        }
+      }, 'memory-plugin:desktop-updates')
+    }
+
     // 只有"路径相同且路由还活着"才算可复用。holder.dispose 非空并不能证明路由还在：
     // 激活失败的 fiber 被释放时路由会消失，但 holder 上的闭包对象还留着。
     if (holder.alive === true && holder.path === API_PATH) {
@@ -444,6 +467,7 @@ function attachApi(ctx, engine, store, debug) {
     try {
       const routeEffect = ctx.effect(() => {
         const routeDispose = mountApi(webServer, () => holder.engine, apiLog, {
+          updates: () => holder.updates,
           store, profileDirectory, authorize: (request) => typeof holder.authorize === 'function' ? holder.authorize(request) : 401,
         })
         holder.alive = true

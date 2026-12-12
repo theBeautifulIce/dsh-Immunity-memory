@@ -164,6 +164,13 @@ await test('注册了全部 14 个工具', () => {
   ])
 })
 
+await test('只准列出记事本时工具说明不指向未授权的详情工具', () => {
+  const { description } = registered.get('memory_notes')
+  assert.match(description, /entry IDs/u)
+  assert.match(description, /advance offset by items.length/iu)
+  assert.doesNotMatch(description, /memory_get/u)
+})
+
 await test('读写工具的公开分类枚举兼容旧值，且旧筛选遵守宿主项目', async () => {
   const expected = ['asset', 'daily', 'event', 'memory', 'persona', 'pitfall', 'project', 'reference', 'skill']
   for (const name of ['memory_notes', 'memory_search', 'memory_write', 'memory_capture']) {

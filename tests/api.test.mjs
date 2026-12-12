@@ -35,7 +35,9 @@ const fakeWebServer = {
     return () => {}
   },
 }
-mountApi(fakeWebServer, engine, log, { authorize, profileDirectory })
+const updateCalls = []
+const desktopUpdates = { action: params => { updateCalls.push(params); return { automatic: false } } }
+mountApi(fakeWebServer, engine, log, { authorize, profileDirectory, updates: () => desktopUpdates })
 assert.equal(routes.length, 1)
 assert.equal(routes[0].kind, 'prefix')
 assert.equal(routes[0].path, API_PATH)
@@ -89,6 +91,26 @@ async function test(title, run) {
 }
 
 try {
+  await test('更新只接受已认证本机面板的单次请求，禁止跨站、代理及旧式调用', async () => {
+    const headers = { cookie: signedSession, 'x-dsh-memory-update': '1' }
+    const request = { method: 'plugin.update', params: { action: 'status' } }
+    for (const [input, status] of [
+      [{ cookie: signedSession }, 403],
+      [{ 'x-dsh-memory-update': '1' }, 401],
+      [{ ...headers, 'sec-fetch-site': 'cross-site' }, 403],
+      [{ ...headers, 'x-forwarded-for': '127.0.0.1' }, 403],
+      [{ ...headers, origin: 'https://example.com' }, 403],
+      [{ ...headers, 'content-type': 'text/plain' }, 403],
+    ]) assert.equal((await rawPost(input, request)).status, status)
+    assert.equal((await rawPost(headers, { ...request, target: 'other' })).status, 403)
+    assert.equal((await fetch(url + '/plugin.update', { headers })).status, 403)
+    assert.equal((await fetch(url + '?path=other', { headers: { ...headers, 'content-type': 'application/json' },
+      method: 'POST', body: JSON.stringify(request) })).status, 403)
+    assert.equal(updateCalls.length, 0)
+    assert.equal((await rawPost(headers, request)).status, 200)
+    assert.deepEqual(updateCalls, [{ action: 'status' }])
+  })
+
   await test('可信 localhost 仍需认证，未认证请求既无法读取也无法签发证据', async () => {
     for (const method of ['bootstrap', 'ui.styles', 'items.list', 'records.evidence', 'records.review', 'records.review.batch',
       'notebooks.navigation.get', 'notebooks.navigation.save']) {

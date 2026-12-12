@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] – 2026-12-12
+
+- Install a release directly in DSH with its .tgz URL or file path. The directory ZIP remains available.
+- Check for GitHub releases in Memory settings. Automatic checks are off by default. Scheduled updates support cancellation and wait for Desktop to exit.
+- Verify the release and installed files. Back up the previous package and active library. Coordinate with the Orchestra installer on shared profiles.
+- Keep the notes listing usable when the host has withheld the tool for reading full entries.
+
 ## [0.6.0] – 2026-12-06
 
 - Fixed Orchestra roles can read verified project facts from the originating profile. Every lookup checks the live attempt and the current source evidence.

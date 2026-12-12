@@ -55,6 +55,7 @@ for (const file of files) {
 if (failures.length === 0) console.log(`✔ ${files.length} 个模块语法正常`)
 
 console.log('\n== 引擎测试 ==')
+run('桌面更新、退出安装与备份', ['--test', 'tests/plugin-update.test.mjs'])
 run('引擎测试', ['tests/engine.test.mjs'])
 
 run('索引模式测试', ['tests/index-mode.test.mjs'])

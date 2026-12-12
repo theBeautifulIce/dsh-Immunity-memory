@@ -444,14 +444,17 @@ const settingsPanel = render('SettingsPanel 全部设置项', React.createElemen
   api, lang: 'zh', boot, notify: noop, onSaved: noop,
 }))
 assert.ok(settingsPanel.includes('mp-card'), '设置面板应有分组卡片')
+assert.match(settingsPanel, /插件更新/u)
+assert.match(settingsPanel, /dsh-Immunity-memory\/releases\/latest/u)
 for (const group of SETTINGS_SCHEMA) {
   assert.ok(settingsPanel.length > 0, `分组 ${group.id} 渲染`)
 }
 
-render('SettingsPanel 英文', React.createElement(SettingsPanel, {
+const englishSettings = render('SettingsPanel 英文', React.createElement(SettingsPanel, {
   api, lang: 'en', boot, notify: noop, onSaved: noop,
 }))
 
+assert.match(englishSettings, /Plugin updates/u)
 const maintenance = render('MaintenancePanel', React.createElement(MaintenancePanel, {
   api, lang: 'zh', boot, notify: noop, onChanged: noop,
 }))

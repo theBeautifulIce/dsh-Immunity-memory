@@ -634,7 +634,7 @@ export function registerTools(ctx, engine, log, isIsolated) {
 
   register({
     name: 'memory_notes',
-    description: 'List notes visible to this session, not the whole library. totalNotes counts visible notes; total counts filtered matches; items contains one page. Keep filters and sort unchanged; advance offset by items.length. Read each ID with memory_get before merging, moving or reporting a full review.',
+    description: 'List notes visible to this session. totalNotes counts visible notes, total counts filtered matches, and items contains one page. Keep filters and sort unchanged. Advance offset by items.length. Use entry IDs to read full notes when permitted. A listing alone cannot support a merge, move or full review.',
     parameters: {
       type: 'object',
       properties: {
