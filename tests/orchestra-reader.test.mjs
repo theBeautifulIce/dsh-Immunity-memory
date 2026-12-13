@@ -81,6 +81,8 @@ test('search and exact retrieval expose the same current, project-only fact and 
   assert.deepEqual(await f.get({ action: 'get', id: 'permitt' }), { status: 'not_found' })
   assert.deepEqual(await f.get({ action: 'get', id: 'permitted', revision: 1 }), { status: 'stale' })
   assert.deepEqual(await f.get({ action: 'get', id: 'permitted', hash: hash('old') }), { status: 'stale' })
+  assert.deepEqual(await f.get({ action: 'search', query: 'ＰＤＦ  ARCHIVE' }), result)
+  assert.deepEqual(await f.get({ action: 'search', query: 'ARCHIVE unrelated' }), { status: 'not_found' })
   assert.deepEqual(await f.get({ action: 'search', query: 'unrelated' }), { status: 'not_found' })
   f.authority.authorize = () => ({ ...f.grant, project_id: workspace })
   assert.deepEqual(await f.get(), result)
@@ -262,9 +264,16 @@ test('the installed DSH prompt assembler skips the Immunity provider for the wor
   catch { return t.skip('requires the installed DSH prompt and scope services') }
   const [{ Context }, { createScope }, { SystemPrompt, renderPrompt }, { ToolsService }] = await Promise.all(modules.map(path => import(pathToFileURL(path).href)))
   const host = new Context()
-  const prompt = new SystemPrompt(host, { includeHarnessIdentity: false })
+  const prompt = new SystemPrompt(host, { includeHarnessIdentity: false,
+    ...(typeof ToolsService.prototype.setRoot === 'function' && { personaPrefix: { get: () => '' }, personaSuffix: { get: () => '' } }) })
   const tools = new ToolsService(host)
-  tools.setExecutor({ describe: definitions => ({ schemas: definitions.map(({ name, description, parameters }) => ({ name, description, parameters })) }) })
+  const lookup = typeof tools.executable === 'function' ? tools.executable.bind(tools) : tools.get.bind(tools)
+  if (typeof tools.setExecutor === 'function') tools.setExecutor({ describe: definitions => ({ schemas: definitions.map(({ name, description, parameters }) => ({ name, description, parameters })) }) })
+  else {
+    const registry = createRequire(realpathSync(root)).resolve('@deepseek-ai/dsh-tool-registry-native')
+    const { NativeToolRegistry } = await import(pathToFileURL(registry).href)
+    tools.setRoot(new NativeToolRegistry())
+  }
   const definition = name => ({ name, description: name, parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'string' }, render: value => [{ type: 'text', text: value }] }, execute: () => name })
   tools.register(definition('memory_search'))
@@ -276,12 +285,12 @@ test('the installed DSH prompt assembler skips the Immunity provider for the wor
   t.after(() => scope.dispose())
   f.agent.ctx = scope.ctx
   f.service.isolate(f.agent)
-  assert.equal(tools.executable('memory_search', f.agent), undefined)
-  assert.equal(tools.executable('memory_search')?.name, 'memory_search')
-  assert.equal(tools.executable('project_business', f.agent)?.name, 'project_business')
+  assert.equal(lookup('memory_search', f.agent), undefined)
+  assert.equal(lookup('memory_search')?.name, 'memory_search')
+  assert.equal(lookup('project_business', f.agent)?.name, 'project_business')
   tools.register(definition('memory_write'))
-  assert.equal(tools.executable('memory_write', f.agent), undefined)
-  assert.equal(tools.executable('memory_write')?.name, 'memory_write')
+  assert.equal(lookup('memory_write', f.agent), undefined)
+  assert.equal(lookup('memory_write')?.name, 'memory_write')
   assert.doesNotMatch(renderPrompt(await prompt.assemble({ scope: f.agent, agent: f.agent })), /fixture-persona/u)
   assert.equal(calls, 0)
   assert.match(renderPrompt(await prompt.assemble({})), /fixture-persona/u)

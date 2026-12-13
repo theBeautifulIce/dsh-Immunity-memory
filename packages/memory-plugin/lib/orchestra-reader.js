@@ -89,7 +89,11 @@ async function readFacts(snapshot, scope, query, recheck, expires) {
   const ambiguous = duplicateItemIds(snapshot.items)
   const items = []
   const evidence = snapshot.meta?.records?.evidence ?? {}
-  const term = query.action === 'search' ? query.query.toLowerCase() : ''
+  // A model may give several keywords in a different order. Require every
+  // keyword on one authorized fact. Never union hits across records or scopes.
+  const normalize = value => value.normalize('NFKC').toLowerCase()
+  const terms = query.action === 'search' ? normalize(query.query).split(/\s+/u).filter(Boolean) : []
+  if (query.action === 'search' && !terms.length) return { status: 'not_found' }
   let unavailable = false
   for (const item of snapshot.items) {
     if (Date.now() >= expires) return { status: 'forbidden' }
@@ -101,7 +105,10 @@ async function readFacts(snapshot, scope, query, recheck, expires) {
       || !Number.isSafeInteger(record.revision) || record.revision < 1 || !digest(record.hash)) continue
     try { validateRecord(recordPayload(record)) } catch { continue }
     const text = JSON.stringify(record.payload)
-    if (term && ![record.summary, record.key, text].some(part => part.toLowerCase().includes(term))) continue
+    if (terms.length) {
+      const parts = [record.summary, record.key, text].map(normalize)
+      if (!terms.every(term => parts.some(part => part.includes(term)))) continue
+    }
     if (query.action === 'get' && (query.revision !== undefined && query.revision !== record.revision
       || query.hash !== undefined && query.hash !== record.hash)) return { status: 'stale' }
     const sources = record.evidenceRefs.filter(ref => Object.hasOwn(evidence, ref)).map(ref => evidence[ref])

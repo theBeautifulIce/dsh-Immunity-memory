@@ -29,15 +29,15 @@
 1. In DSH, open **Plugins → Add plugin** and paste this URL into **Package name or address**.
 
    ```text
-   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz
+   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.3/dsh-memory-plugin-0.6.3.tgz
    ```
 
-2. Choose **Install → Enable now**. You can also paste the full path to a [downloaded .tgz](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz). Keep the archive in place for DSH. The Windows x64 package includes the native search and compute binaries.
+2. Choose **Install → Enable now**. You can also paste the full path to a [downloaded .tgz](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.3/dsh-memory-plugin-0.6.3.tgz). Keep the archive in place for DSH. The Windows x64 package includes the native search and compute binaries.
 3. Open **Memory** in the sidebar. If the old page is still visible after upgrading, quit DSH from the app menu and reopen it. You can change the appearance in **Memory → Settings**.
 
 ## Updates
 
-Version 0.6.2 works with DSH Desktop 0.2.2-rc.5 and 0.3.0-rc.1. If the panel asks you to sign in after a Desktop upgrade, install this package directly and keep your memory library.
+Version 0.6.3 works with DSH Desktop 0.2.2-rc.5 and 0.3.0-rc.1. If the panel asks you to sign in after a Desktop upgrade, install this package directly and keep your memory library.
 
 Starting with v0.6.1, open **Memory → Settings → Plugin updates**. Updates are manual by default. **Check for updates** reads release metadata only. Confirm the download, wait until it is ready, then quit DSH from its app menu. Allow time for backup and installation before reopening DSH. You can cancel a scheduled update before quitting.
 
@@ -46,6 +46,10 @@ Automatic updates are opt-in. When enabled, the plugin checks immediately and th
 Only a newer stable GitHub release from this repository qualifies. The updater checks the SHA-256 digest, package identity, version and layout, backs up the current plugin and library, then installs with the bundled Desktop CLI and verifies the installed files. Recovery files and receipts are stored under `DSH_HOME/memory-updater/operations/`. Keep them private. Finish running tasks before quitting.
 
 Upgrade older releases once using the address above. Online installation requires a recognized Desktop archive installation. Other hosts and development setups can use the [release files](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/latest). For a directory install, extract the plugin ZIP and use `plugin_manager action=install_bundle target="D:/Downloads/dsh-memory-plugin"` with the folder containing `package.json`.
+
+## Orchestra roles
+
+Enable project memory on a role to let it search verified facts in the task’s original project. Every search term must match the same record. The role cannot write via this tool or select a different project. Regular conversations retain their normal memory tools.
 
 ## Inside the plugin
 

@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.3] – 2026-12-13
+
+- Keep ordinary memory tools out of Orchestra worker sessions on the DSH 0.3 host tool registry. Preserve the 0.2 registration path and ordinary sibling conversations.
+- Let a delegated role search verified facts in the original project with multiple space-separated terms. Match every term on the same fact and recheck evidence and authorization before returning it.
+- Clarify the parameters used to save ordinary memories and structured records.
+
 ## [0.6.2] – 2026-12-13
 
 - Use the signed-in desktop identity supplied by DSH 0.3.0-rc.1 for the memory panel. Keep DSH 0.2.2-rc.5 support and reject expired or non-owner sessions.

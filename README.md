@@ -29,15 +29,15 @@
 1. 打开 DSH 的「插件 → 添加插件」。将下面的地址粘贴到「包名或地址」。
 
    ```text
-   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz
+   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.3/dsh-memory-plugin-0.6.3.tgz
    ```
 
-2. 点击「安装 → 立即启用」。已[下载插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz)时也可粘贴本地 `.tgz` 的完整路径，无需解压。请保留下载的文件，供宿主后续使用。Windows x64 包内已带检索与计算程序。
+2. 点击「安装 → 立即启用」。已[下载插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.3/dsh-memory-plugin-0.6.3.tgz)时也可粘贴本地 `.tgz` 的完整路径，无需解压。请保留下载的文件，供宿主后续使用。Windows x64 包内已带检索与计算程序。
 3. 打开左侧栏「记忆」。升级后若仍看到旧页面，从「应用」正常退出再打开 DSH。面板外观可在「记忆 → 设置」中调整。
 
 ## 检查与安装更新
 
-v0.6.2 可在 DSH Desktop 0.2.2-rc.5 和 0.3.0-rc.1 使用。已升级 DSH 且记忆页提示重新登录时，请直接安装上面的新版包，无需移除已有记忆。
+v0.6.3 可在 DSH Desktop 0.2.2-rc.5 和 0.3.0-rc.1 使用。已升级 DSH 且记忆页提示重新登录时，请直接安装上面的新版包，无需移除已有记忆。
 
 从 v0.6.1 起，在「记忆 → 设置 → 插件更新」查看当前版本。**默认手动更新**。点击「检查更新」只获取版本信息。确认后点击「下载」，看到「已准备好」再从「应用」退出 DSH，给备份和安装留出时间。退出前可以取消本次更新。
 
@@ -46,6 +46,10 @@ v0.6.2 可在 DSH Desktop 0.2.2-rc.5 和 0.3.0-rc.1 使用。已升级 DSH 且�
 仅接收本仓库更高的 GitHub 正式版，核对 SHA-256、版本、包声明和文件。退出后先备份，调用当前 Desktop 自带的安装命令，再逐个核对文件。恢复材料与安装记录保存在 `DSH_HOME/memory-updater/operations/`。其中可能含私人记忆，请勿公开上传。升级前请先让运行中的任务完成。
 
 旧版本请先用上面的地址升级一次。在线更新适用于可识别的 Desktop 插件包安装。开发目录、旧版目录安装或其他宿主可使用[发布页](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/latest)的离线包。需要目录安装时，下载同版本插件 ZIP，解压后使用 `plugin_manager action=install_bundle target="D:/Downloads/dsh-memory-plugin"`，把示例地址换成含有 `package.json` 的目录。
+
+## 配合 Orchestra 使用
+
+在角色设定中开启「项目记忆查询」后，角色可只读检索任务原项目已授权、已核验的事实。搜索词可以用空格分隔，所有词须匹配同一条记忆。执行角色不能自行切换项目，也不能通过这个入口写入长期记忆。普通会话仍按原权限使用记忆工具。
 
 ## 它怎样工作
 
