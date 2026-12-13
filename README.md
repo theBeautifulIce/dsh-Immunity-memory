@@ -29,13 +29,15 @@
 1. 打开 DSH 的「插件 → 添加插件」。将下面的地址粘贴到「包名或地址」。
 
    ```text
-   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.1/dsh-memory-plugin-0.6.1.tgz
+   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz
    ```
 
-2. 点击「安装 → 立即启用」。已[下载插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.1/dsh-memory-plugin-0.6.1.tgz)时也可粘贴本地 `.tgz` 的完整路径，无需解压。请保留下载的文件，供宿主后续使用。Windows x64 包内已带检索与计算程序。
+2. 点击「安装 → 立即启用」。已[下载插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz)时也可粘贴本地 `.tgz` 的完整路径，无需解压。请保留下载的文件，供宿主后续使用。Windows x64 包内已带检索与计算程序。
 3. 打开左侧栏「记忆」。升级后若仍看到旧页面，从「应用」正常退出再打开 DSH。面板外观可在「记忆 → 设置」中调整。
 
 ## 检查与安装更新
+
+v0.6.2 可在 DSH Desktop 0.2.2-rc.5 和 0.3.0-rc.1 使用。已升级 DSH 且记忆页提示重新登录时，请直接安装上面的新版包，无需移除已有记忆。
 
 从 v0.6.1 起，在「记忆 → 设置 → 插件更新」查看当前版本。**默认手动更新**。点击「检查更新」只获取版本信息。确认后点击「下载」，看到「已准备好」再从「应用」退出 DSH，给备份和安装留出时间。退出前可以取消本次更新。
 

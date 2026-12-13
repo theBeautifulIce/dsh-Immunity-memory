@@ -523,6 +523,21 @@ function notFound(id) {
   return error
 }
 
+// DSH 0.3 supplies a live, authenticated Peer to a required WebRoute.
+// Only 0.2 has requestRejection. A denial on the new route is final.
+export function authorizeMemoryRequest(connection, request, peer) {
+  if (request.aborted || request.socket?.destroyed) return 401
+  if (typeof connection?.admit === 'function') {
+    // 0.3 passes its admitted Peer to the route. 0.2.2 exposes the same
+    // admission result on the connection, with a two-argument route handler.
+    const result = peer === undefined ? connection.admit(request) : { peer }
+    if (result?.rejection !== undefined) return result.rejection === 403 ? 403 : 401
+    if (result?.peer?.signal?.aborted !== false) return 401
+    return result.peer.principal?.kind === 'owner' ? undefined : 403
+  }
+  return typeof connection?.requestRejection === 'function' ? connection.requestRejection(request) : 401
+}
+
 /**
  * 把路由挂到 Host 的 webServer 上，返回释放器。
  *
@@ -537,8 +552,10 @@ export function mountApi(webServer, engineAccessor, log, options = {}) {
   return webServer.register({
     kind: 'prefix',
     path: basePath,
-    handler: (req, res) => {
-      handleRequest(req, res, methods, log, basePath, options.authorize, options.updates).catch((error) => {
+    auth: 'required',
+    handler: (req, res, peer) => {
+      const authorize = (request) => options.authorize ? options.authorize(request, peer) : 401
+      return handleRequest(req, res, methods, log, basePath, authorize, options.updates).catch((error) => {
         log('warn', `接口异常：${message(error)}`)
         sendJson(res, 500, { ok: false, error: { code: 'internal', message: message(error) } })
       })
@@ -565,6 +582,11 @@ async function handleRequest(req, res, methods, log, basePath, authorize, update
   let body = {}
   if (req.method === 'POST') {
     body = await readJsonBody(req)
+    // The host can revoke the caller while a POST body is still in flight.
+    const denied = await authorize(req)
+    if (denied !== undefined) {
+      return sendJson(res, denied === 403 ? 403 : 401, { ok: false, error: { code: 'authorization_lost', message: '会话权限已变化，请重新打开记忆管理。' } })
+    }
   } else if (req.method !== 'GET') {
     res.writeHead(405, { allow: 'GET, POST' })
     res.end()

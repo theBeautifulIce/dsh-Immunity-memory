@@ -4,7 +4,7 @@
 
 ## 安装与第一次使用
 
-打开 DSH 的「插件 → 添加插件」，在「包名或地址」粘贴 [v0.6.1 插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.1/dsh-memory-plugin-0.6.1.tgz) 的直链或本地 `.tgz` 完整路径，点击「安装 → 立即启用」。在同一个项目的两次聊天里试试保存并找回一条记忆。
+打开 DSH 的「插件 → 添加插件」，在「包名或地址」粘贴 [v0.6.2 插件包](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz) 的直链或本地 `.tgz` 完整路径，点击「安装 → 立即启用」。在同一个项目的两次聊天里试试保存并找回一条记忆。
 
 「记忆 → 设置 → 插件更新」默认手动检查。确认下载，看到准备完成后，从「应用」退出 DSH，再留出备份和安装时间。也可以开启自动更新正式版，开启后每天检查。开关只保存在当前电脑上。旧版目录安装和恢复方式见[安装说明](https://github.com/theBeautifulIce/dsh-Immunity-memory#三步安装)。
 

@@ -29,13 +29,15 @@
 1. In DSH, open **Plugins → Add plugin** and paste this URL into **Package name or address**.
 
    ```text
-   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.1/dsh-memory-plugin-0.6.1.tgz
+   https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz
    ```
 
-2. Choose **Install → Enable now**. You can also paste the full path to a [downloaded .tgz](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.1/dsh-memory-plugin-0.6.1.tgz). Keep the archive in place for DSH. The Windows x64 package includes the native search and compute binaries.
+2. Choose **Install → Enable now**. You can also paste the full path to a [downloaded .tgz](https://github.com/theBeautifulIce/dsh-Immunity-memory/releases/download/v0.6.2/dsh-memory-plugin-0.6.2.tgz). Keep the archive in place for DSH. The Windows x64 package includes the native search and compute binaries.
 3. Open **Memory** in the sidebar. If the old page is still visible after upgrading, quit DSH from the app menu and reopen it. You can change the appearance in **Memory → Settings**.
 
 ## Updates
+
+Version 0.6.2 works with DSH Desktop 0.2.2-rc.5 and 0.3.0-rc.1. If the panel asks you to sign in after a Desktop upgrade, install this package directly and keep your memory library.
 
 Starting with v0.6.1, open **Memory → Settings → Plugin updates**. Updates are manual by default. **Check for updates** reads release metadata only. Confirm the download, wait until it is ready, then quit DSH from its app menu. Allow time for backup and installation before reopening DSH. You can cancel a scheduled update before quitting.
 

@@ -110,6 +110,7 @@ if (!FAST) {
 
   console.log('\n== 接口测试 ==')
   run('接口测试', ['tests/api.test.mjs'])
+  run('新旧宿主身份与轮次', ['--test', 'tests/desktop-compat.test.mjs'])
 
   console.log('\n== 界面渲染测试 ==')
   run('界面渲染测试', ['tests/client.render.mjs'])

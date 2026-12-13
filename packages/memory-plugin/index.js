@@ -18,14 +18,14 @@ import { message } from './lib/store.js'
 import { createStorage } from './lib/storage.js'
 import { createEngine } from './lib/engine.js'
 import { createNativeCore } from './lib/native.js'
-import { API_PATH, LEGACY_API_PATH, mountApi, setTrustedHosts } from './lib/api.js'
+import { API_PATH, LEGACY_API_PATH, authorizeMemoryRequest, mountApi, setTrustedHosts } from './lib/api.js'
 import { createUpdates } from './lib/update/controller.js'
 import { desktopInstaller, version as pluginVersion } from './lib/update/desktop.js'
 import { registerTools } from './lib/tools.js'
 import { createAuditHook } from './lib/audit.js'
 import { createFileLogger } from './lib/log-file.js'
 import { messageText } from './lib/capture.js'
-import { hostScope } from './lib/read-scope.js'
+import { hostScope, hostTurnStart } from './lib/read-scope.js'
 import { createOrchestraMemoryReader } from './lib/orchestra-reader.js'
 
 export const name = 'dsh-memory-plugin'
@@ -222,8 +222,8 @@ export async function apply(ctx, config) {
     let turnId
     let agent
     try {
-      turnId = ctx.get('sessionProjections')?.stateOf(session, 'turnBoundary')?.openTurnStartSeq
       agent = ctx.get('agents')?.get?.(session?.id)
+      turnId = hostTurnStart(ctx, session)
     } catch {
       // Older hosts may lack turn boundaries; project reads are still possible.
     }
@@ -419,10 +419,7 @@ function attachApi(ctx, engine, store, debug) {
     }
     holder.engine = engine
     if (connectionCtx !== undefined) {
-      holder.authorize = (request) => {
-        const connection = connectionCtx.get('connection')
-        return typeof connection?.requestRejection === 'function' ? connection.requestRejection(request) : 401
-      }
+      holder.authorize = (request, peer) => authorizeMemoryRequest(connectionCtx.get('connection'), request, peer)
     }
 
     // Keep the update preference outside the importable memory database. A reused route
@@ -468,7 +465,7 @@ function attachApi(ctx, engine, store, debug) {
       const routeEffect = ctx.effect(() => {
         const routeDispose = mountApi(webServer, () => holder.engine, apiLog, {
           updates: () => holder.updates,
-          store, profileDirectory, authorize: (request) => typeof holder.authorize === 'function' ? holder.authorize(request) : 401,
+          store, profileDirectory, authorize: (request, peer) => typeof holder.authorize === 'function' ? holder.authorize(request, peer) : 401,
         })
         holder.alive = true
         debug(`attach: 路由已激活 ${API_PATH}`)
@@ -509,7 +506,7 @@ function attachApi(ctx, engine, store, debug) {
       disposers.push(ctx.effect(
         () => mountApi(webServer, () => holder.engine, apiLog, {
           store, profileDirectory, path: LEGACY_API_PATH,
-          authorize: (request) => typeof holder.authorize === 'function' ? holder.authorize(request) : 401,
+          authorize: (request, peer) => typeof holder.authorize === 'function' ? holder.authorize(request, peer) : 401,
         }),
         'memory-plugin:api-legacy',
       ))

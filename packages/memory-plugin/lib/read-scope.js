@@ -5,6 +5,13 @@ import { isDescriptiveRecord } from './records.js'
 const stringValue = (value) => typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 const coordinate = (value) => Number.isSafeInteger(value) ? String(value) : stringValue(value)
 
+// Keep prompt, capture and delegated reads on the same host turn.
+export function hostTurnStart(ctx, session) {
+  const agents = ctx?.get?.('agents')
+  if (typeof agents?.turnBoundaryOf === 'function') return agents.turnBoundaryOf(session)?.openTurnStartSeq
+  return ctx?.get?.('sessionProjections')?.stateOf?.(session, 'turnBoundary')?.openTurnStartSeq
+}
+
 export function canonicalWorkspace(value) {
   const path = stringValue(value)
   if (path === null || path === '*') return null
@@ -53,7 +60,7 @@ export function hostScope(input = {}, settings = {}, { prompt = false } = {}) {
   let turnId = coordinate(input?.turnId)
   if (turnId === null && session !== undefined) {
     try {
-      turnId = coordinate(agent?.ctx?.get?.('sessionProjections')?.stateOf(session, 'turnBoundary')?.openTurnStartSeq)
+      turnId = coordinate(hostTurnStart(agent?.ctx, session))
     } catch {
       // A host without the projection may still support workspace-scoped reads.
     }
