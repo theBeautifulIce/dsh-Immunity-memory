@@ -377,3 +377,43 @@ for (const aliases of [false,true]) test('delegated search/get keep case-distinc
   assert.deepEqual(await restored[0]({action:'get',id:ids[0]}),{status:'unavailable'})
   assert.deepEqual(await restored[1]({action:'get',id:ids[0]}),{status:'not_found'})
 })
+
+test('DSH 0.3 keeps ordinary tools masked across reentrant change, late registration and a hidden root', () => {
+  const f = fixture()
+  const { agent } = f
+  const names = ['memory_search', 'read']
+  const masks = new Set()
+  const visible = () => names.filter(name => ![...masks].some(mask => mask.includes(name)))
+  let refresh, changes = 0
+  agent.ctx.on = (event, callback) => { assert.equal(event, 'tools/change'); refresh = callback }
+  agent.ctx.tools = {
+    getAll(scope) { assert.equal(scope, agent); return visible().map(name => ({ name })) },
+    restrict({ deny }) {
+      assert.ok(++changes < 5)
+      masks.add(deny)
+      refresh()
+      return () => { masks.delete(deny); refresh() }
+    },
+  }
+  // A registered tool may already be hidden by the host or another restriction.
+  const service = { register: () => () => {} }
+  toolSurface(service, f.engine, () => true).register({ name: 'memory_write' })
+  f.service.isolate(agent)
+  assert.deepEqual(visible(), ['read'])
+  assert.ok([...masks][0].includes('memory_write'))
+  names.push('memory_write', 'memory_late')
+  refresh()
+  refresh()
+  assert.deepEqual(visible(), ['read'])
+  assert.equal(masks.size, 1)
+  assert.equal(changes, 2)
+})
+
+test('missing or failed tool enumeration cannot authorize a child or fall back to stale data', async () => {
+  for (const bad of [{ view: undefined }, { getAll() { throw new Error('unavailable') } }, { restrict: undefined }]) {
+    const f = fixture()
+    Object.assign(f.agent.ctx.tools, bad)
+    assert.throws(() => f.service.isolate(f.agent), /unavailable|fresh scoped/)
+    assert.deepEqual(await f.get(), { status: 'forbidden' })
+  }
+})

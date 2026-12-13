@@ -16,7 +16,7 @@ const LAYER_ENUM = LAYERS.map((layer) => layer.id)
 const WRITABLE_LAYER_ENUM = LAYERS.filter((layer) => layer.immutable !== true).map((layer) => layer.id)
 const RECORD_INPUT = {
   type: 'object',
-  description: 'Structured record with fields specific to the record kind. Use evidence references provided by the host.',
+  description: 'Structured writes only. Omit this field entirely for ordinary content writes. Use only evidenceRefs issued by this host. Never invent IDs or use a quote as an ID.',
   required: RECORD_SCHEMA.required,
   properties: {
     schemaVersion: { type: 'number', enum: [2] },
@@ -490,7 +490,7 @@ export function registerTools(ctx, engine, log, isIsolated) {
 
   register({
     name: 'memory_write',
-    description: 'Save a durable memory or notebook entry for later sessions. Use it for user preferences, project facts, decisions and anything worth recalling after this conversation. Decide the mutable layer yourself from the meaning of the content; there is no server-side default layer. Prefer one focused fact per call. For L4 learning items and L5 todos: keep the body to one line, put the detail in a notebook entry (type=note), then link it with refs and set indexMode=true, so the detail loads only when it is needed.',
+    description: 'Save a durable memory or notebook entry for later sessions. For ordinary writes use top-level content, layer, ttlDays and quote, without record. Scoped writes require a structured record with host evidence. Never mix these formats or guess evidenceRefs. Decide the mutable layer yourself from the meaning of the content; there is no server-side default layer. Prefer one focused fact per call. For L4 learning items and L5 todos: keep the body to one line, put the detail in a notebook entry (type=note), then link it with refs and set indexMode=true, so the detail loads only when it is needed.',
     parameters: {
       type: 'object',
       properties: {

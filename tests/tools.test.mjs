@@ -193,6 +193,8 @@ await test('读写工具的公开分类枚举兼容旧值，且旧筛选遵守�
 
 await test('memory_write 写入并渲染确认文本', async () => {
   const def = registered.get('memory_write')
+  assert.match(def.description, /without record.*Scoped writes require/)
+  assert.match(def.parameters.properties.record.description, /Never invent IDs/)
   const value = await def.execute(
     { content: '工具测试：记忆插件使用 JSON 文件存储。', layer: 'L4', tags: ['测试'], ttlDays: 30 },
     { ...toolContext, turn: 42 },

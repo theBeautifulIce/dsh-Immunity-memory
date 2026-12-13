@@ -1,5 +1,6 @@
 import { isAbsolute, win32 } from 'node:path'
 import { canonicalWorkspace, hostScope, isUsable, isVisible } from './read-scope.js'
+import { ordinaryMemoryTools } from './progressive-tools.js'
 import { LAYER_IDS, layerEnabled, normalizeSettings } from './settings.js'
 import { duplicateItemIds } from './store.js'
 import { canReadEvidence, recordHash, recordPayload, validateRecord } from './records.js'
@@ -42,8 +43,15 @@ function hideOrdinaryTools(agent) {
   const ctx = agent.ctx
   let release
   let signature
+  // DSH 0.3 lists only visible tools. Keep previous denials when our own
+  // restriction hides them, including across synchronous tools/change events.
+  const denied = new Set()
+  const modern = typeof ctx.tools.getAll === 'function'
   const refresh = () => {
-    const names = [...ctx.tools.view(agent).restrictableNames].filter(name => name.startsWith('memory_')).sort()
+    const offered = modern ? ctx.tools.getAll(agent).map(tool => tool.name) : ctx.tools.view(agent).restrictableNames
+    if (modern) for (const name of ordinaryMemoryTools()) denied.add(name)
+    for (const name of offered) if (name.startsWith('memory_')) denied.add(name)
+    const names = [...denied].sort()
     const next = JSON.stringify(names)
     if (signature === next) return
     // Setting a restriction emits tools/change. Record the signature first.
@@ -116,7 +124,8 @@ export function createOrchestraMemoryReader(ctx, engine, readSnapshot) {
   function isolate(agent) {
     if (isolated.has(agent)) return
     if (!isChild(agent) || typeof agent.ctx?.systemPrompt?.section !== 'function' || typeof agent.ctx?.on !== 'function'
-      || typeof agent.ctx?.tools?.view !== 'function' || typeof agent.ctx?.tools?.restrict !== 'function'
+      || (typeof agent.ctx?.tools?.getAll !== 'function' && typeof agent.ctx?.tools?.view !== 'function')
+      || typeof agent.ctx?.tools?.restrict !== 'function'
       || typeof agent.session.snapshotEvents !== 'function'
       || agent.session.snapshotEvents().some(event => ['request/header', 'system/message', 'turn/start'].includes(event.type))) {
       throw new Error('Orchestra memory isolation requires a fresh scoped DSH child')

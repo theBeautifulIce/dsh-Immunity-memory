@@ -1,5 +1,10 @@
 import { hostScope } from './read-scope.js'
 
+// Keep names even when hidden by an outer scope or waiting to be enabled.
+// A new child can deny these before a tool is registered or reloaded.
+const ordinary = new Set()
+export const ordinaryMemoryTools = () => [...ordinary]
+
 const resident = new Set(['memory_search', 'memory_get', 'memory_notes', 'memory_context'])
 const discovery = 'memory_discover'
 
@@ -40,6 +45,7 @@ export function toolSurface(service, engine, isIsolated) {
   return {
     register(definition) {
       const { name } = definition
+      if (name.startsWith('memory_')) ordinary.add(name)
       if (!capable && (initial.enabled === false || (progressive && !resident.has(name)))) return
       const wrapped = { ...definition, async execute(args, exec) {
         if (!available(name, exec, engine.getSettings()) || (progressive && capable && !current(name, exec?.agent))) throw new Error('Memory tool is unavailable')
