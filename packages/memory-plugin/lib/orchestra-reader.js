@@ -49,7 +49,9 @@ function hideOrdinaryTools(agent) {
   const modern = typeof ctx.tools.getAll === 'function'
   const refresh = () => {
     const offered = modern ? ctx.tools.getAll(agent).map(tool => tool.name) : ctx.tools.view(agent).restrictableNames
-    if (modern) for (const name of ordinaryMemoryTools()) denied.add(name)
+    // 0.2 lists all restrictable names and rejects a denial for an unloaded name.
+    if (!modern) denied.clear()
+    else for (const name of ordinaryMemoryTools()) denied.add(name)
     for (const name of offered) if (name.startsWith('memory_')) denied.add(name)
     const names = [...denied].sort()
     const next = JSON.stringify(names)

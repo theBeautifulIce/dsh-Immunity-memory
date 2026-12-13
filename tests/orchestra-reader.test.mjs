@@ -417,3 +417,30 @@ test('missing or failed tool enumeration cannot authorize a child or fall back t
     assert.deepEqual(await f.get(), { status: 'forbidden' })
   }
 })
+
+test('DSH 0.2 drops unloaded names before restricting a new registration', () => {
+  const f = fixture()
+  const { agent } = f
+  const offered = new Set(['memory_search', 'memory_write', 'read'])
+  let refresh
+  const active = new Set()
+  agent.ctx.on = (event, callback) => { refresh = callback }
+  agent.ctx.tools = {
+    view: () => ({ restrictableNames: offered }),
+    restrict({ deny }) {
+      assert.ok(deny.every(name => offered.has(name)))
+      active.add(deny)
+      refresh()
+      return () => { active.delete(deny); refresh() }
+    },
+  }
+  f.service.isolate(agent)
+  offered.delete('memory_write')
+  refresh()
+  offered.add('memory_new')
+  refresh()
+  assert.deepEqual([...active], [['memory_new', 'memory_search']])
+  offered.add('memory_write')
+  refresh()
+  assert.deepEqual([...active], [['memory_new', 'memory_search', 'memory_write']])
+})
